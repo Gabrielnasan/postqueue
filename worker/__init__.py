@@ -1,0 +1,1 @@
+"""Postqueue Celery worker package."""
