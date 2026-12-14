@@ -11,6 +11,7 @@ COPY worker ./worker
 COPY migrations ./migrations
 
 RUN pip install --no-cache-dir . \
+    && mkdir -p /app/media \
     && useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /app
 

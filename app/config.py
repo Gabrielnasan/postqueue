@@ -1,6 +1,7 @@
 """Application settings loaded from environment variables."""
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +38,10 @@ class Settings(BaseSettings):
     s3_region: str = "us-east-1"
     s3_access_key_id: str = ""
     s3_secret_access_key: SecretStr = SecretStr("")
+
+    storage_backend: Literal["s3", "local"] = "s3"
+    local_media_dir: str = "./media"
+    local_media_public_base_url: str = "http://localhost:8000/media/files"
 
     max_upload_mb: int = 300
     publish_poll_interval_seconds: int = 60

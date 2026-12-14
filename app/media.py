@@ -1,15 +1,20 @@
 """Validated MP4/MOV media upload endpoint backed by S3-compatible storage."""
 
+import asyncio
 import logging
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, BinaryIO, Literal, cast
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.config import Settings
 from app.storage import (
+    InvalidMediaKeyError,
+    LocalMediaStorage,
     MediaStorage,
     S3MediaStorage,
     StorageError,
@@ -49,6 +54,16 @@ class MediaUploadResponse(BaseModel):
     object_key: str
     content_type: Literal["video/mp4", "video/quicktime"]
     size_bytes: int
+
+
+class LocalMediaFileResponse(BaseModel):
+    """Metadata for an MP4/MOV video available in the user's local media folder."""
+
+    object_key: str
+    media_url: str
+    content_type: Literal["video/mp4", "video/quicktime"]
+    size_bytes: int
+    modified_at: datetime
 
 
 def resolve_video_format(
@@ -95,10 +110,27 @@ def _get_app_settings(request: Request) -> Settings:
     return request.app.state.settings
 
 
+def _build_local_storage(settings: Settings) -> LocalMediaStorage:
+    local_dir = settings.local_media_dir.strip()
+    public_base_url = settings.local_media_public_base_url.strip()
+    if not local_dir or not public_base_url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Local media storage is not configured",
+        )
+    return LocalMediaStorage(
+        root_dir=local_dir,
+        public_base_url=public_base_url,
+    )
+
+
 def get_media_storage(
     settings: Annotated[Settings, Depends(_get_app_settings)],
 ) -> MediaStorage:
-    """Build an S3MediaStorage instance or raise 503 if S3 settings are missing."""
+    """Build the configured MediaStorage backend (S3/R2 or local directory)."""
+    if settings.storage_backend == "local":
+        return _build_local_storage(settings)
+
     bucket = settings.s3_bucket.strip()
     public_base_url = settings.s3_public_base_url.strip()
     access_key = settings.s3_access_key_id.strip()
@@ -217,3 +249,53 @@ async def upload_media(
         content_type=canonical_content_type,
         size_bytes=uploaded.size_bytes,
     )
+
+
+@router.get("/local", response_model=list[LocalMediaFileResponse])
+async def list_local_media(
+    settings: Annotated[Settings, Depends(_get_app_settings)],
+) -> list[LocalMediaFileResponse]:
+    """List MP4/MOV videos placed in the configured local folder for scheduling."""
+    if settings.storage_backend != "local":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Local media browsing requires STORAGE_BACKEND=local",
+        )
+
+    local_storage = _build_local_storage(settings)
+    files = await asyncio.to_thread(
+        local_storage.list_videos,
+        allowed_extensions=ALLOWED_EXTENSION_TO_MIME,
+    )
+    return [LocalMediaFileResponse.model_validate(item, from_attributes=True) for item in files]
+
+
+@router.get("/files/{object_key:path}")
+async def serve_local_media_file(
+    object_key: str,
+    settings: Annotated[Settings, Depends(_get_app_settings)],
+) -> FileResponse:
+    """Serve a validated MP4/MOV file from the local media directory."""
+    if settings.storage_backend != "local":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Media file not found",
+        )
+
+    local_storage = _build_local_storage(settings)
+    try:
+        safe_path = local_storage.resolve_safe_path(object_key)
+    except InvalidMediaKeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid media object key",
+        ) from exc
+
+    canonical_mime = ALLOWED_EXTENSION_TO_MIME.get(safe_path.suffix.lower())
+    if canonical_mime is None or not safe_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Media file not found",
+        )
+
+    return FileResponse(path=safe_path, media_type=canonical_mime)

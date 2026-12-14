@@ -1,7 +1,8 @@
 """Media upload validation and S3-compatible storage tests."""
 
 import logging
-from typing import Any, BinaryIO
+from pathlib import Path
+from typing import Any, BinaryIO, Literal
 
 import pytest
 from botocore.exceptions import ClientError
@@ -12,7 +13,13 @@ from app.config import Settings
 from app.main import create_app
 from app.media import get_media_storage
 from app.security import generate_encryption_key
-from app.storage import S3MediaStorage, StorageError, UploadedObject
+from app.storage import (
+    InvalidMediaKeyError,
+    LocalMediaStorage,
+    S3MediaStorage,
+    StorageError,
+    UploadedObject,
+)
 
 
 class _DummyPool:
@@ -62,6 +69,9 @@ class _FakeMediaStorage:
 def _media_settings(
     *,
     max_upload_mb: int = 300,
+    storage_backend: Literal["s3", "local"] = "s3",
+    local_media_dir: str = "./media",
+    local_media_public_base_url: str = "http://localhost:8000/media/files",
     s3_access_key_id: str = "minioadmin",
     s3_secret_access_key: str = "minioadmin123",
     s3_bucket: str = "postqueue-media",
@@ -75,6 +85,9 @@ def _media_settings(
         redis_url="redis://localhost:6379/0",
         token_encryption_key=generate_encryption_key(),
         max_upload_mb=max_upload_mb,
+        storage_backend=storage_backend,
+        local_media_dir=local_media_dir,
+        local_media_public_base_url=local_media_public_base_url,
         s3_endpoint_url="http://localhost:9000",
         s3_public_base_url=s3_public_base_url,
         s3_bucket=s3_bucket,
@@ -336,3 +349,125 @@ async def test_s3_media_storage_upload_and_client_error_handling() -> None:
             content_type="video/mp4",
             size_bytes=len(payload),
         )
+
+
+def test_local_storage_upload_and_serve_file_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    media_dir = tmp_path / "user_reels"
+    settings = _media_settings(
+        storage_backend="local",
+        local_media_dir=str(media_dir),
+        local_media_public_base_url="https://my-tunnel.example.com/media/files",
+    )
+    payload = _sample_mp4_bytes(256)
+
+    with _make_client(monkeypatch, settings=settings) as client:
+        upload_resp = client.post(
+            "/media/upload",
+            files={"file": ("cut_01.mp4", payload, "video/mp4")},
+        )
+        assert upload_resp.status_code == 201
+        body = upload_resp.json()
+        object_key = body["object_key"]
+        assert body["media_url"] == f"https://my-tunnel.example.com/media/files/{object_key}"
+        assert (media_dir / object_key).is_file()
+
+        serve_resp = client.get(f"/media/files/{object_key}")
+        assert serve_resp.status_code == 200
+        assert serve_resp.headers["content-type"] == "video/mp4"
+        assert serve_resp.content == payload
+
+
+def test_local_media_folder_discovery_lists_user_dropped_videos_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    media_dir = tmp_path / "watched_folder"
+    nested_dir = media_dir / "nested"
+    nested_dir.mkdir(parents=True)
+
+    mp4_bytes = _sample_mp4_bytes(64)
+    mov_bytes = _sample_mov_bytes()
+    (media_dir / "clip_a.mp4").write_bytes(mp4_bytes)
+    (nested_dir / "clip_b.MOV").write_bytes(mov_bytes)
+    (media_dir / "notes.txt").write_text("ignore me", encoding="utf-8")
+    (media_dir / ".hidden.mp4").write_bytes(mp4_bytes)
+
+    settings = _media_settings(
+        storage_backend="local",
+        local_media_dir=str(media_dir),
+        local_media_public_base_url="https://my-tunnel.example.com/media/files",
+    )
+
+    with _make_client(monkeypatch, settings=settings) as client:
+        list_resp = client.get("/media/local")
+        assert list_resp.status_code == 200
+        items = list_resp.json()
+        keys = {item["object_key"] for item in items}
+        assert keys == {"clip_a.mp4", "nested/clip_b.MOV"}
+
+        by_key = {item["object_key"]: item for item in items}
+        assert by_key["clip_a.mp4"]["content_type"] == "video/mp4"
+        assert (
+            by_key["clip_a.mp4"]["media_url"]
+            == "https://my-tunnel.example.com/media/files/clip_a.mp4"
+        )
+        assert by_key["nested/clip_b.MOV"]["content_type"] == "video/quicktime"
+        assert (
+            by_key["nested/clip_b.MOV"]["media_url"]
+            == "https://my-tunnel.example.com/media/files/nested/clip_b.MOV"
+        )
+
+        serve_mov = client.get("/media/files/nested/clip_b.MOV")
+        assert serve_mov.status_code == 200
+        assert serve_mov.headers["content-type"] == "video/quicktime"
+        assert serve_mov.content == mov_bytes
+
+
+def test_local_media_blocks_path_traversal_and_non_video_files(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    media_dir = tmp_path / "safe_media"
+    media_dir.mkdir(parents=True)
+    (media_dir / "notes.txt").write_text("sensitive", encoding="utf-8")
+    outside_video = tmp_path / "outside.mp4"
+    outside_video.write_bytes(_sample_mp4_bytes(16))
+
+    local_storage = LocalMediaStorage(
+        root_dir=media_dir,
+        public_base_url="http://localhost:8000/media/files",
+    )
+    for bad_key in ("../outside.mp4", "sub/../../outside.mp4", "/etc/passwd", "a\\b.mp4", ""):
+        with pytest.raises(InvalidMediaKeyError):
+            local_storage.resolve_safe_path(bad_key)
+
+    settings = _media_settings(
+        storage_backend="local",
+        local_media_dir=str(media_dir),
+    )
+    with _make_client(monkeypatch, settings=settings) as client:
+        txt_resp = client.get("/media/files/notes.txt")
+        assert txt_resp.status_code == 404
+
+        encoded_traversal = client.get("/media/files/%2e%2e/outside.mp4")
+        assert encoded_traversal.status_code in {400, 404}
+
+
+def test_local_media_endpoints_disabled_in_s3_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    settings = _media_settings(
+        storage_backend="s3",
+        local_media_dir=str(tmp_path),
+    )
+    with _make_client(monkeypatch, settings=settings) as client:
+        local_resp = client.get("/media/local")
+        file_resp = client.get("/media/files/reel.mp4")
+
+    assert local_resp.status_code == 400
+    assert "STORAGE_BACKEND=local" in local_resp.json()["detail"]
+    assert file_resp.status_code == 404
