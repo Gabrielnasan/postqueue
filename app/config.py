@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     publish_poll_interval_seconds: int = 60
     publish_max_poll_attempts: int = 5
     token_refresh_threshold_days: int = 10
+    oauth_state_ttl_seconds: int = 600
 
 
 @lru_cache
