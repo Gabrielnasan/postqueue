@@ -10,6 +10,7 @@ from app.auth import router as auth_router
 from app.config import Settings, get_settings
 from app.db import apply_migrations_async, check_db_health, create_pool
 from app.logging import configure_logging
+from app.posts import router as posts_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -38,6 +39,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.include_router(auth_router)
+    application.include_router(posts_router)
 
     @application.get("/health", tags=["system"])
     async def health_check(request: Request) -> JSONResponse:
