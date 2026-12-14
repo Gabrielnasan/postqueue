@@ -26,6 +26,10 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
     beat_schedule={
+        "sweep-due-scheduled-posts": {
+            "task": "worker.publish.sweep_due_posts",
+            "schedule": 60.0,
+        },
         "refresh-expiring-instagram-tokens": {
             "task": "worker.tokens.refresh_expiring_tokens",
             "schedule": crontab(hour=3, minute=0),
