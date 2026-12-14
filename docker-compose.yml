@@ -72,6 +72,9 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
+      LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
+      LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
       S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-http://localhost:9000/postqueue-media}
       S3_BUCKET: ${S3_BUCKET:-postqueue-media}
@@ -79,6 +82,8 @@ services:
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin123}
     ports:
       - "8000:8000"
+    volumes:
+      - ./media:/app/media
     depends_on:
       postgres:
         condition: service_healthy
@@ -95,6 +100,9 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
+      LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
+      LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
       S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-http://localhost:9000/postqueue-media}
       S3_BUCKET: ${S3_BUCKET:-postqueue-media}
@@ -116,6 +124,9 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
+      LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
+      LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
       S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-http://localhost:9000/postqueue-media}
       S3_BUCKET: ${S3_BUCKET:-postqueue-media}

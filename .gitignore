@@ -21,6 +21,9 @@ venv/
 .coverage
 htmlcov/
 
+# Local media storage
+media/
+
 # Editors and OS files
 .vscode/
 .idea/
