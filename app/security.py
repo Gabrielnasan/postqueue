@@ -1,5 +1,8 @@
 """Symmetric encryption helpers for storing OAuth access tokens at rest."""
 
+import secrets
+import time
+
 from cryptography.fernet import Fernet, InvalidToken
 
 
@@ -42,3 +45,37 @@ def decrypt_token(ciphertext: str, key: str) -> str:
         return fernet.decrypt(ciphertext.encode("ascii")).decode("utf-8")
     except InvalidToken as exc:
         raise TokenDecryptionError("Failed to decrypt token") from exc
+
+
+def create_oauth_state(key: str) -> str:
+    """Create a signed, encrypted OAuth CSRF state token using Fernet."""
+    fernet = _build_fernet(key, TokenEncryptionError)
+    nonce = secrets.token_urlsafe(24)
+    return fernet.encrypt(nonce.encode("ascii")).decode("ascii")
+
+
+def verify_oauth_state(
+    state: str,
+    key: str,
+    max_age_seconds: int = 600,
+    *,
+    current_time: int | None = None,
+) -> bool:
+    """Verify an encrypted OAuth state token and enforce its expiration TTL."""
+    if not isinstance(state, str) or not state.strip() or max_age_seconds <= 0:
+        return False
+    try:
+        fernet = _build_fernet(key, TokenDecryptionError)
+    except TokenDecryptionError:
+        return False
+
+    now = int(time.time()) if current_time is None else current_time
+    try:
+        payload = fernet.decrypt_at_time(
+            state.strip().encode("ascii"),
+            ttl=max_age_seconds,
+            current_time=now,
+        )
+    except (InvalidToken, ValueError):
+        return False
+    return bool(payload)
