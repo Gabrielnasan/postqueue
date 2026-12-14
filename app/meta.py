@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlencode
 
 import httpx
@@ -15,6 +15,11 @@ INSTAGRAM_GRAPH_BASE_URL = "https://graph.instagram.com"
 INSTAGRAM_LOGIN_SCOPES: tuple[str, ...] = (
     "instagram_business_basic",
     "instagram_business_content_publish",
+)
+
+ContainerStatusCode = Literal["IN_PROGRESS", "FINISHED", "ERROR", "EXPIRED", "PUBLISHED"]
+VALID_CONTAINER_STATUS_CODES: frozenset[str] = frozenset(
+    {"IN_PROGRESS", "FINISHED", "ERROR", "EXPIRED", "PUBLISHED"}
 )
 
 
@@ -45,6 +50,21 @@ class UnsupportedAccountTypeError(ValueError):
         )
 
 
+class PublishingQuotaExceededError(MetaAPIError):
+    """Raised when the Instagram account has reached its live publishing quota."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        quota_usage: int | None = None,
+        quota_total: int | None = None,
+    ) -> None:
+        self.quota_usage = quota_usage
+        self.quota_total = quota_total
+        super().__init__(message, status_code=429, error_code=9)
+
+
 @dataclass(frozen=True, slots=True)
 class ShortLivedTokenResponse:
     """Short-lived Instagram user access token returned from code exchange."""
@@ -69,6 +89,34 @@ class InstagramProfile:
     ig_user_id: str
     username: str
     account_type: Literal["business", "creator"]
+
+
+@dataclass(frozen=True, slots=True)
+class PublishingLimit:
+    """Live Instagram content publishing quota returned by Meta Graph."""
+
+    quota_usage: int
+    quota_total: int
+    quota_duration: int | None = None
+
+    @property
+    def remaining(self) -> int:
+        """Return remaining publish capacity in the current rolling window."""
+        return max(0, self.quota_total - self.quota_usage)
+
+    @property
+    def has_quota(self) -> bool:
+        """Return True if at least one more publish slot is available."""
+        return self.quota_usage < self.quota_total
+
+
+@dataclass(frozen=True, slots=True)
+class ContainerStatus:
+    """Processing status for a Meta Reels media container."""
+
+    container_id: str
+    status_code: ContainerStatusCode
+    error_message: str | None = None
 
 
 def normalize_account_type(raw_account_type: str | None) -> Literal["business", "creator"]:
@@ -312,3 +360,153 @@ class MetaInstagramClient:
             api_error_fallback="Failed to refresh long-lived token",
         )
         return self._parse_long_lived_token(payload)
+
+    async def get_content_publishing_limit(
+        self,
+        ig_user_id: str,
+        access_token: str,
+    ) -> PublishingLimit:
+        """Fetch live rolling-window publishing quota for an Instagram account."""
+        payload = await self._request_payload(
+            "GET",
+            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{ig_user_id}/content_publishing_limit",
+            params={
+                "fields": "quota_usage,config",
+                "access_token": access_token,
+            },
+            network_error_message="Failed to reach Meta content publishing limit endpoint",
+            api_error_fallback="Failed to query content publishing limit",
+        )
+
+        quota_usage = payload.get("quota_usage")
+        if isinstance(quota_usage, bool) or not isinstance(quota_usage, int) or quota_usage < 0:
+            raise MetaAPIError("Meta API response missing valid quota_usage")
+
+        config = payload.get("config")
+        if not isinstance(config, dict):
+            raise MetaAPIError("Meta API response missing publishing quota config")
+
+        quota_total = config.get("quota_total")
+        if isinstance(quota_total, bool) or not isinstance(quota_total, int) or quota_total <= 0:
+            raise MetaAPIError("Meta API response missing valid quota_total")
+
+        raw_duration = config.get("quota_duration")
+        quota_duration = (
+            raw_duration
+            if isinstance(raw_duration, int) and not isinstance(raw_duration, bool)
+            else None
+        )
+        return PublishingLimit(
+            quota_usage=quota_usage,
+            quota_total=quota_total,
+            quota_duration=quota_duration,
+        )
+
+    async def create_reel_container(
+        self,
+        ig_user_id: str,
+        access_token: str,
+        *,
+        video_url: str,
+        caption: str = "",
+    ) -> str:
+        """Create a Reels media container on Meta Graph at publish time."""
+        payload = await self._request_payload(
+            "POST",
+            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{ig_user_id}/media",
+            data={
+                "media_type": "REELS",
+                "video_url": video_url,
+                "caption": caption,
+                "access_token": access_token,
+            },
+            network_error_message="Failed to reach Meta media container creation endpoint",
+            api_error_fallback="Failed to create Reels media container",
+        )
+
+        container_id = payload.get("id")
+        if not isinstance(container_id, str) or not container_id.strip():
+            raise MetaAPIError("Meta API response missing container id")
+        return container_id.strip()
+
+    async def get_container_status(
+        self,
+        container_id: str,
+        access_token: str,
+    ) -> ContainerStatus:
+        """Query the processing status of a Meta media container."""
+        payload = await self._request_payload(
+            "GET",
+            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{container_id}",
+            params={
+                "fields": "status_code,status",
+                "access_token": access_token,
+            },
+            network_error_message="Failed to reach Meta container status endpoint",
+            api_error_fallback="Failed to fetch media container status",
+        )
+
+        raw_status_code = payload.get("status_code")
+        if not isinstance(raw_status_code, str):
+            raise MetaAPIError("Meta API response missing container status_code")
+        normalized_code = raw_status_code.strip().upper()
+        if normalized_code not in VALID_CONTAINER_STATUS_CODES:
+            raise MetaAPIError(f"Unexpected container status_code: {normalized_code}")
+
+        error_message: str | None = None
+        if normalized_code in {"ERROR", "EXPIRED"}:
+            raw_status_detail = payload.get("status")
+            if isinstance(raw_status_detail, str) and raw_status_detail.strip():
+                error_message = redact_secrets(raw_status_detail.strip())
+
+        return ContainerStatus(
+            container_id=container_id,
+            status_code=cast(ContainerStatusCode, normalized_code),
+            error_message=error_message,
+        )
+
+    async def publish_container(
+        self,
+        ig_user_id: str,
+        access_token: str,
+        *,
+        creation_id: str,
+    ) -> str:
+        """Publish a FINISHED Reels media container to the Instagram feed."""
+        payload = await self._request_payload(
+            "POST",
+            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{ig_user_id}/media_publish",
+            data={
+                "creation_id": creation_id,
+                "access_token": access_token,
+            },
+            network_error_message="Failed to reach Meta media_publish endpoint",
+            api_error_fallback="Failed to publish media container",
+        )
+
+        media_id = payload.get("id")
+        if not isinstance(media_id, str) or not media_id.strip():
+            raise MetaAPIError("Meta API response missing published media id")
+        return media_id.strip()
+
+    async def get_media_permalink(
+        self,
+        media_id: str,
+        access_token: str,
+    ) -> str | None:
+        """Fetch the permanent Instagram URL (permalink) for a published media object."""
+        payload = await self._request_payload(
+            "GET",
+            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{media_id}",
+            params={
+                "fields": "permalink",
+                "access_token": access_token,
+            },
+            network_error_message="Failed to reach Meta media permalink endpoint",
+            api_error_fallback="Failed to fetch published media permalink",
+        )
+
+        permalink = payload.get("permalink")
+        if isinstance(permalink, str) and permalink.strip():
+            return permalink.strip()
+        return None
