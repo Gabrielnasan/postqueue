@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, Literal, Protocol
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from uuid import uuid4
 
 import boto3
@@ -74,6 +74,18 @@ def build_media_object_key(extension: str) -> str:
     return f"reels/{date_prefix}/{uuid4().hex}{normalized}"
 
 
+def _extract_relative_key_from_base(media_url: str, base_url: str) -> str | None:
+    clean_url = media_url.strip()
+    clean_base = base_url.strip().rstrip("/")
+    if not clean_url or not clean_base or not clean_url.startswith(f"{clean_base}/"):
+        return None
+
+    raw_tail = clean_url[len(clean_base) + 1 :]
+    raw_tail = raw_tail.split("?", 1)[0].split("#", 1)[0]
+    decoded = unquote(raw_tail).lstrip("/")
+    return decoded or None
+
+
 class S3MediaStorage:
     """Async S3-compatible media storage powered by boto3 in a worker thread."""
 
@@ -138,6 +150,47 @@ class S3MediaStorage:
             content_type=content_type,
             size_bytes=size_bytes,
         )
+
+    def extract_key_from_url(self, media_url: str) -> str | None:
+        """Return the S3 object key if media_url belongs to this storage base URL."""
+        return _extract_relative_key_from_base(media_url, self.public_base_url)
+
+    async def delete_object(self, key: str) -> bool:
+        """Delete an object from S3-compatible storage by key."""
+        clean_key = key.lstrip("/")
+        try:
+            await asyncio.to_thread(
+                self._client.delete_object,
+                Bucket=self.bucket,
+                Key=clean_key,
+            )
+        except (BotoCoreError, ClientError, OSError) as exc:
+            logger.warning("Object storage delete failed (%s)", type(exc).__name__)
+            raise StorageError("Failed to delete media from object storage") from exc
+        return True
+
+    def _archive_object_sync(self, key: str, dest_key: str) -> None:
+        self._client.copy_object(
+            Bucket=self.bucket,
+            CopySource={"Bucket": self.bucket, "Key": key},
+            Key=dest_key,
+        )
+        self._client.delete_object(Bucket=self.bucket, Key=key)
+
+    async def archive_object(self, key: str, *, archive_prefix: str = "published") -> str:
+        """Move an S3 object under archive_prefix via copy + delete."""
+        clean_key = key.lstrip("/")
+        prefix = archive_prefix.strip("/")
+        if clean_key == prefix or clean_key.startswith(f"{prefix}/"):
+            return clean_key
+
+        dest_key = f"{prefix}/{clean_key}" if prefix else clean_key
+        try:
+            await asyncio.to_thread(self._archive_object_sync, clean_key, dest_key)
+        except (BotoCoreError, ClientError, OSError) as exc:
+            logger.warning("Object storage archive failed (%s)", type(exc).__name__)
+            raise StorageError("Failed to archive media in object storage") from exc
+        return dest_key
 
 
 def _write_local_file(target: Path, file_obj: BinaryIO) -> None:
@@ -295,3 +348,75 @@ class LocalMediaStorage:
 
         discovered.sort(key=lambda item: item.modified_at, reverse=True)
         return discovered
+
+    def extract_key_from_url(self, media_url: str) -> str | None:
+        """Return a validated local object key if media_url belongs to this server."""
+        raw_key = _extract_relative_key_from_base(media_url, self.public_base_url)
+        if raw_key is None:
+            return None
+        try:
+            self.resolve_safe_path(raw_key)
+        except InvalidMediaKeyError:
+            return None
+        return raw_key
+
+    def _resolve_safe_sidecar(self, video_path: Path) -> Path | None:
+        sidecar = video_path.with_suffix(".txt")
+        if not sidecar.exists():
+            return None
+        try:
+            resolved = sidecar.resolve()
+        except OSError:
+            return None
+        if not resolved.is_relative_to(self.root_dir) or not resolved.is_file():
+            return None
+        return resolved
+
+    def _delete_local_sync(self, target: Path) -> bool:
+        if not target.is_file():
+            return False
+        sidecar = self._resolve_safe_sidecar(target)
+        target.unlink()
+        if sidecar is not None:
+            sidecar.unlink()
+        return True
+
+    async def delete_file(self, key: str) -> bool:
+        """Delete a local media file and any safe sidecar .txt caption."""
+        target = self.resolve_safe_path(key)
+        try:
+            return await asyncio.to_thread(self._delete_local_sync, target)
+        except OSError as exc:
+            logger.warning("Local media delete failed (%s)", type(exc).__name__)
+            raise StorageError("Failed to delete local media file") from exc
+
+    def _archive_local_sync(self, target: Path, dest: Path) -> str | None:
+        if not target.is_file():
+            return None
+        resolved_dest = dest
+        if resolved_dest.exists():
+            resolved_dest = resolved_dest.with_name(
+                f"{resolved_dest.stem}_{uuid4().hex[:8]}{resolved_dest.suffix}"
+            )
+        resolved_dest.parent.mkdir(parents=True, exist_ok=True)
+        sidecar = self._resolve_safe_sidecar(target)
+        shutil.move(str(target), str(resolved_dest))
+        if sidecar is not None:
+            shutil.move(str(sidecar), str(resolved_dest.with_suffix(".txt")))
+        return resolved_dest.relative_to(self.root_dir).as_posix()
+
+    async def archive_file(self, key: str, *, archive_dir: str = "published") -> str | None:
+        """Move a local media file and its sidecar .txt into archive_dir."""
+        target = self.resolve_safe_path(key)
+        clean_key = key.lstrip("/")
+        prefix = archive_dir.strip("/")
+        if prefix and clean_key.startswith(f"{prefix}/"):
+            return clean_key if target.is_file() else None
+
+        dest_key = f"{prefix}/{clean_key}" if prefix else clean_key
+        dest = self.resolve_safe_path(dest_key)
+        try:
+            return await asyncio.to_thread(self._archive_local_sync, target, dest)
+        except OSError as exc:
+            logger.warning("Local media archive failed (%s)", type(exc).__name__)
+            raise StorageError("Failed to archive local media file") from exc
