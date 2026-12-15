@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     storage_backend: Literal["s3", "local"] = "s3"
     local_media_dir: str = "./media"
     local_media_public_base_url: str = "http://localhost:8000/media/files"
+    media_cleanup_policy: Literal["none", "delete", "archive"] = "none"
 
     max_upload_mb: int = 300
     publish_poll_interval_seconds: int = 60

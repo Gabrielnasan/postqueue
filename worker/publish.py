@@ -22,12 +22,20 @@ from app.meta import (
     PublishingQuotaExceededError,
 )
 from app.security import TokenDecryptionError, decrypt_token
+from app.storage import (
+    InvalidMediaKeyError,
+    LocalMediaStorage,
+    S3MediaStorage,
+    StorageError,
+)
 from worker.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_PUBLISH_RETRIES = 3
 BASE_RETRY_BACKOFF_SECONDS = 60
+
+CleanupStatus = Literal["skipped", "deleted", "archived", "failed"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +49,7 @@ class PublishResult:
     container_id: str | None = None
     error: str | None = None
     retry_countdown_seconds: int | None = None
+    cleanup_status: CleanupStatus | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the publish result into a JSON-compatible dictionary."""
@@ -52,6 +61,7 @@ class PublishResult:
             "container_id": self.container_id,
             "error": self.error,
             "retry_countdown_seconds": self.retry_countdown_seconds,
+            "cleanup_status": self.cleanup_status,
         }
 
 
@@ -393,6 +403,7 @@ async def _publish_claimed_post(
     retry_attempt: int,
     max_retries: int,
     sleep_fn: Callable[[float], Awaitable[None]],
+    media_storage: S3MediaStorage | LocalMediaStorage | None = None,
 ) -> PublishResult:
     post_id: UUID = claimed["id"]
     token_expires_at: datetime = claimed["token_expires_at"]
@@ -508,13 +519,132 @@ async def _publish_claimed_post(
         )
 
     logger.info("Published Reel post id=%s media_id=%s", post_id, published_media_id)
+    cleanup_status = await cleanup_published_media_async(
+        conn,
+        post_id=post_id,
+        media_url=claimed["media_url"],
+        settings=settings,
+        storage=media_storage,
+    )
     return PublishResult(
         post_id=post_id,
         status="published",
         published_media_id=published_media_id,
         permalink=permalink,
         container_id=container_id,
+        cleanup_status=cleanup_status,
     )
+
+
+async def has_other_pending_posts_for_media_url(
+    conn: psycopg.AsyncConnection[dict[str, Any]],
+    *,
+    media_url: str,
+    exclude_post_id: UUID,
+) -> bool:
+    """Return True if another scheduled or processing post still references media_url."""
+    cursor = await conn.execute(
+        """
+        SELECT 1 AS in_use
+        FROM scheduled_posts
+        WHERE media_url = %s
+          AND id <> %s
+          AND status IN ('scheduled', 'processing')
+        LIMIT 1
+        """,
+        (media_url, exclude_post_id),
+    )
+    return await cursor.fetchone() is not None
+
+
+def _build_cleanup_storage(settings: Settings) -> S3MediaStorage | LocalMediaStorage | None:
+    if settings.storage_backend == "local":
+        local_dir = settings.local_media_dir.strip()
+        public_base = settings.local_media_public_base_url.strip()
+        if not local_dir or not public_base:
+            return None
+        return LocalMediaStorage(root_dir=local_dir, public_base_url=public_base)
+
+    bucket = settings.s3_bucket.strip()
+    public_base = settings.s3_public_base_url.strip()
+    access_key = settings.s3_access_key_id.strip()
+    secret_key = settings.s3_secret_access_key.get_secret_value().strip()
+    if not bucket or not public_base or not access_key or not secret_key:
+        return None
+    return S3MediaStorage(
+        endpoint_url=settings.s3_endpoint_url,
+        public_base_url=public_base,
+        bucket=bucket,
+        region=settings.s3_region,
+        access_key_id=access_key,
+        secret_access_key=secret_key,
+    )
+
+
+async def cleanup_published_media_async(
+    conn: psycopg.AsyncConnection[dict[str, Any]],
+    *,
+    post_id: UUID,
+    media_url: str,
+    settings: Settings,
+    storage: S3MediaStorage | LocalMediaStorage | None = None,
+) -> CleanupStatus:
+    """Apply configured post-publish cleanup (delete or archive) safely."""
+    policy = settings.media_cleanup_policy
+    if policy == "none":
+        return "skipped"
+
+    if await has_other_pending_posts_for_media_url(
+        conn,
+        media_url=media_url,
+        exclude_post_id=post_id,
+    ):
+        logger.info(
+            "Skipping media cleanup for post id=%s (media still referenced by pending posts)",
+            post_id,
+        )
+        return "skipped"
+
+    active_storage = storage or _build_cleanup_storage(settings)
+    if active_storage is None:
+        logger.warning(
+            "Skipping media cleanup for post id=%s (storage backend is not configured)",
+            post_id,
+        )
+        return "skipped"
+
+    object_key = active_storage.extract_key_from_url(media_url)
+    if object_key is None:
+        return "skipped"
+
+    try:
+        if policy == "delete":
+            if isinstance(active_storage, LocalMediaStorage):
+                removed = await active_storage.delete_file(object_key)
+            else:
+                removed = await active_storage.delete_object(object_key)
+            outcome: CleanupStatus = "deleted" if removed else "skipped"
+        else:
+            if isinstance(active_storage, LocalMediaStorage):
+                archived_key = await active_storage.archive_file(object_key)
+            else:
+                archived_key = await active_storage.archive_object(object_key)
+            outcome = "archived" if archived_key is not None else "skipped"
+    except (StorageError, InvalidMediaKeyError, OSError) as exc:
+        logger.warning(
+            "Post-publish media cleanup failed for post id=%s (%s)",
+            post_id,
+            type(exc).__name__,
+        )
+        return "failed"
+
+    if outcome in {"deleted", "archived"}:
+        logger.info(
+            "Post-publish media cleanup completed for post id=%s status=%s",
+            post_id,
+            outcome,
+        )
+    return outcome
 
 
 async def publish_post_async(
@@ -526,6 +656,7 @@ async def publish_post_async(
     retry_attempt: int = 0,
     max_retries: int = DEFAULT_MAX_PUBLISH_RETRIES,
     sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    media_storage: S3MediaStorage | LocalMediaStorage | None = None,
 ) -> PublishResult:
     """Claim and publish a single scheduled Reel post idempotently."""
     client = meta_client or MetaInstagramClient(
@@ -553,6 +684,7 @@ async def publish_post_async(
             retry_attempt=retry_attempt,
             max_retries=max_retries,
             sleep_fn=sleep_fn,
+            media_storage=media_storage,
         )
 
     if conn is not None:
