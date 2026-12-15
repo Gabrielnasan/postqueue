@@ -163,28 +163,58 @@ class LocalMediaStorage:
         encoded = quote(key.lstrip("/"), safe="/")
         return f"{self.public_base_url}/{encoded}"
 
+    def _validate_relative_key(
+        self,
+        raw_value: str,
+        *,
+        allow_empty: bool,
+        error_message: str,
+    ) -> str:
+        if not isinstance(raw_value, str):
+            raise InvalidMediaKeyError(error_message)
+
+        clean_value = raw_value.strip()
+        if allow_empty:
+            clean_value = clean_value.strip("/")
+            if not clean_value:
+                return ""
+        elif not clean_value or clean_value.startswith("/"):
+            raise InvalidMediaKeyError(error_message)
+
+        if "\x00" in clean_value or "\\" in clean_value or raw_value.strip().startswith("/"):
+            raise InvalidMediaKeyError(error_message)
+
+        parts = clean_value.split("/")
+        if any(part in {"", ".", ".."} for part in parts):
+            raise InvalidMediaKeyError(error_message)
+
+        return clean_value
+
     def resolve_safe_path(self, key: str) -> Path:
         """Resolve an object key inside root_dir and block path traversal or escapes."""
-        if not isinstance(key, str):
-            raise InvalidMediaKeyError("Invalid media object key")
-
-        clean_key = key.strip()
-        if (
-            not clean_key
-            or "\x00" in clean_key
-            or "\\" in clean_key
-            or clean_key.startswith("/")
-        ):
-            raise InvalidMediaKeyError("Invalid media object key")
-
-        parts = clean_key.split("/")
-        if any(part in {"", ".", ".."} for part in parts):
-            raise InvalidMediaKeyError("Invalid media object key")
-
+        clean_key = self._validate_relative_key(
+            key,
+            allow_empty=False,
+            error_message="Invalid media object key",
+        )
         candidate = (self.root_dir / PurePosixPath(clean_key)).resolve()
         if candidate == self.root_dir or not candidate.is_relative_to(self.root_dir):
             raise InvalidMediaKeyError("Invalid media object key")
+        return candidate
 
+    def resolve_safe_subdir(self, subfolder: str = "") -> Path:
+        """Resolve an optional subfolder inside root_dir safely."""
+        clean_sub = self._validate_relative_key(
+            subfolder,
+            allow_empty=True,
+            error_message="Invalid media subfolder",
+        )
+        if not clean_sub:
+            return self.root_dir
+
+        candidate = (self.root_dir / PurePosixPath(clean_sub)).resolve()
+        if candidate != self.root_dir and not candidate.is_relative_to(self.root_dir):
+            raise InvalidMediaKeyError("Invalid media subfolder")
         return candidate
 
     async def upload_fileobj(
@@ -214,13 +244,19 @@ class LocalMediaStorage:
         self,
         *,
         allowed_extensions: dict[str, Literal["video/mp4", "video/quicktime"]],
+        subfolder: str = "",
+        exclude_top_dirs: frozenset[str] = frozenset(),
     ) -> list[LocalMediaFile]:
-        """List MP4/MOV video files inside root_dir ordered from newest to oldest."""
-        if not self.root_dir.exists() or not self.root_dir.is_dir():
+        """List MP4/MOV video files inside root_dir or subfolder, newest first."""
+        scan_root = self.resolve_safe_subdir(subfolder)
+        if not scan_root.exists() or not scan_root.is_dir():
             return []
 
+        apply_top_dir_exclusion = not subfolder.strip() and bool(exclude_top_dirs)
+        excluded_lower = {name.lower() for name in exclude_top_dirs}
+
         discovered: list[LocalMediaFile] = []
-        for entry in self.root_dir.rglob("*"):
+        for entry in scan_root.rglob("*"):
             try:
                 resolved = entry.resolve()
             except OSError:
@@ -233,6 +269,8 @@ class LocalMediaStorage:
 
             rel_path = resolved.relative_to(self.root_dir)
             if any(part.startswith(".") for part in rel_path.parts):
+                continue
+            if apply_top_dir_exclusion and rel_path.parts[0].lower() in excluded_lower:
                 continue
 
             content_type = allowed_extensions.get(resolved.suffix.lower())
