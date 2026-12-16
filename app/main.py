@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.auth import router as auth_router
 from app.batch import router as batch_router
@@ -13,6 +14,8 @@ from app.db import apply_migrations_async, check_db_health, create_pool
 from app.logging import configure_logging
 from app.media import router as media_router
 from app.posts import router as posts_router
+from app.web import STATIC_DIR
+from app.web import router as web_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -44,6 +47,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(media_router)
     application.include_router(batch_router)
     application.include_router(posts_router)
+    application.include_router(web_router)
+    application.mount("/static", StaticFiles(directory=STATIC_DIR, check_dir=False), name="static")
 
     @application.get("/health", tags=["system"])
     async def health_check(request: Request) -> JSONResponse:

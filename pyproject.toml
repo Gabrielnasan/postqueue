@@ -31,6 +31,9 @@ dev = [
 [tool.setuptools.packages.find]
 include = ["app*", "worker*"]
 
+[tool.setuptools.package-data]
+app = ["static/*"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
