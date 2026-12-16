@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Postqueue — Agendador de Reels Open Source</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <div id="mobile-backdrop" class="mobile-backdrop hidden" aria-hidden="true"></div>
+
+    <div class="app-shell">
+      <aside id="sidebar" class="sidebar" aria-label="Navegação principal">
+        <div class="sidebar-top">
+          <a href="#dashboard" class="brand" data-nav="dashboard">
+            <svg
+              class="brand-mark"
+              width="28"
+              height="28"
+              viewBox="0 0 28 28"
+              fill="none"
+              xmlns="http://www.w3.org/2000/svg"
+              aria-hidden="true"
+            >
+              <path
+                d="M4 5.5H17.5C21.366 5.5 24 8.0147 24 11.4C24 14.7853 21.366 17.3 17.5 17.3H10.5V13.4H17.2C18.9 13.4 20 12.6 20 11.4C20 10.2 18.9 9.4 17.2 9.4H4V5.5Z"
+                fill="#F34620"
+              />
+              <path d="M4 11.8H14.5V15.7H9.8L9.2 18.5H4V11.8Z" fill="#F34620" />
+              <path d="M4 19.6H9.6L8.4 24H4V19.6Z" fill="#F34620" />
+            </svg>
+            <span class="brand-name">postqueue</span>
+          </a>
+
+          <button
+            id="workspace-switcher"
+            type="button"
+            class="workspace-card"
+            title="Alternar ou gerenciar contas"
+          >
+            <span id="workspace-avatar" class="workspace-avatar">PQ</span>
+            <span class="workspace-meta">
+              <span id="workspace-title" class="workspace-title">Meu Estúdio</span>
+              <span id="workspace-subtitle" class="workspace-subtitle">Instagram Reels</span>
+            </span>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M4.5 6.5L8 10L11.5 6.5"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
+          <div class="nav-group">
+            <div class="nav-label">PUBLICAÇÕES</div>
+            <nav class="nav-list">
+              <button type="button" class="nav-item active" data-nav="dashboard">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4" />
+                  <rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4" />
+                  <rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4" />
+                  <rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4" />
+                </svg>
+                <span>Visão geral</span>
+              </button>
+
+              <button type="button" class="nav-item" data-nav="calendar">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <rect x="2" y="3" width="12" height="11" rx="1.8" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M2 6.5H14" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M5.5 1.8V4.2M10.5 1.8V4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <span>Calendário</span>
+              </button>
+
+              <button type="button" class="nav-item" data-nav="composer">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M11.6 2.4L13.6 4.4L5.8 12.2L2.8 13L3.6 10L11.6 2.4Z"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+                <span>Criar post</span>
+              </button>
+
+              <button type="button" class="nav-item" data-nav="queue">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M8 2L14 5.2L8 8.4L2 5.2L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+                  <path d="M2 8.2L8 11.4L14 8.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                  <path d="M2 11.2L8 14.4L14 11.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Fila de posts</span>
+              </button>
+
+              <button type="button" class="nav-item" data-nav="drafts">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path
+                    d="M4 2H9.8L12.5 4.7V13.5C12.5 13.8 12.2 14 11.9 14H4C3.7 14 3.5 13.8 3.5 13.5V2.5C3.5 2.2 3.7 2 4 2Z"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linejoin="round"
+                  />
+                  <path d="M5.5 8H10.5M5.5 10.8H8.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <span>Rascunhos</span>
+              </button>
+
+              <button type="button" class="nav-item" data-nav="library">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="11" rx="1.8" stroke="currentColor" stroke-width="1.4" />
+                  <circle cx="5.8" cy="6.2" r="1.1" fill="currentColor" />
+                  <path d="M2.5 11.5L6.2 8.4L9 10.7L11 9.1L13.8 11.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Biblioteca</span>
+              </button>
+            </nav>
+          </div>
+
+          <div class="nav-group">
+            <div class="nav-label">GERENCIAR</div>
+            <nav class="nav-list">
+              <button type="button" class="nav-item" data-nav="accounts">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <circle cx="6.2" cy="5.5" r="2.2" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M2.2 13C2.5 10.7 4.2 9.5 6.2 9.5C8.2 9.5 9.9 10.7 10.2 13" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                  <circle cx="11.4" cy="6.2" r="1.6" stroke="currentColor" stroke-width="1.4" />
+                  <path d="M11.6 9.8C12.8 10 13.7 11 13.9 12.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+                </svg>
+                <span>Contas</span>
+              </button>
+
+              <button type="button" class="nav-item" data-nav="settings">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <circle cx="8" cy="8" r="2.1" stroke="currentColor" stroke-width="1.4" />
+                  <path
+                    d="M8 1.8V3.2M8 12.8V14.2M1.8 8H3.2M12.8 8H14.2M3.6 3.6L4.6 4.6M11.4 11.4L12.4 12.4M12.4 3.6L11.4 4.6M4.6 11.4L3.6 12.4"
+                    stroke="currentColor"
+                    stroke-width="1.4"
+                    stroke-linecap="round"
+                  />
+                </svg>
+                <span>Configurações</span>
+              </button>
+            </nav>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <button type="button" id="sidebar-health-btn" class="sidebar-status-card" data-nav="health">
+            <span class="sidebar-status-main">
+              <span id="sidebar-status-dot" class="status-dot operational"></span>
+              <span>
+                <span id="sidebar-status-title" class="sidebar-status-title">Sistema online</span>
+                <span id="sidebar-status-sub" class="sidebar-status-sub">Docker / v0.1.0</span>
+              </span>
+            </span>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M6 4L10 8L6 12"
+                stroke="currentColor"
+                stroke-width="1.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </button>
+
+          <a
+            class="open-source-link"
+            href="https://github.com/Gabrielnasan/postqueue"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path
+                d="M6 12.5C2.8 13.4 2.8 11 1.5 10.6M10.2 14V11.4C10.2 10.6 10.3 10.2 9.8 9.7C11.7 9.5 13.7 8.8 13.7 5.5C13.7 4.6 13.4 3.8 12.8 3.2C13 2.6 12.9 1.8 12.6 1.3C12.6 1.3 11.8 1 10.2 2.1C8.8 1.7 7.2 1.7 5.8 2.1C4.2 1 3.4 1.3 3.4 1.3C3.1 1.8 3 2.6 3.2 3.2C2.6 3.8 2.3 4.6 2.3 5.5C2.3 8.8 4.3 9.5 6.2 9.7C5.8 10.1 5.7 10.6 5.8 11.4V14"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span>Código aberto</span>
+            <span aria-hidden="true">↗</span>
+          </a>
+        </div>
+      </aside>
+
+      <main class="main-canvas">
+        <div class="mobile-bar">
+          <button type="button" id="mobile-menu-btn" class="btn btn-secondary btn-sm">
+            Menu
+          </button>
+          <span class="mobile-brand">postqueue</span>
+          <button type="button" class="btn btn-primary btn-sm" data-quick-compose>
+            + Novo post
+          </button>
+        </div>
+
+        <header id="page-header" class="page-header">
+          <div class="header-left">
+            <div class="kicker">
+              <span class="kicker-square" aria-hidden="true"></span>
+              <span id="header-kicker">CARREGANDO...</span>
+            </div>
+            <h1 id="page-title" class="page-title">
+              Visão geral<span class="accent-dot">.</span>
+            </h1>
+          </div>
+
+          <div id="header-actions" class="header-actions"></div>
+        </header>
+
+        <div class="header-rule"></div>
+
+        <div id="mode-banner" class="mode-banner hidden" role="status"></div>
+
+        <section id="view-root" class="view-root" aria-live="polite"></section>
+      </main>
+    </div>
+
+    <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
+    <div id="toast-root" class="toast-stack" aria-live="assertive"></div>
+
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>
