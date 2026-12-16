@@ -1,0 +1,176 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-postqueue}
+      POSTGRES_USER: ${POSTGRES_USER:-postqueue}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postqueue}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postqueue} -d ${POSTGRES_DB:-postqueue}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    profiles: ["minio"]
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-minioadmin123}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  minio-init:
+    image: minio/mc:latest
+    profiles: ["minio"]
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_ACCESS_KEY:-minioadmin123}
+      S3_BUCKET: ${S3_BUCKET:-postqueue-media}
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 \"$$MINIO_ROOT_USER\" \"$$MINIO_ROOT_PASSWORD\" &&
+      mc mb --ignore-existing \"local/$$S3_BUCKET\" &&
+      mc anonymous set download \"local/$$S3_BUCKET\"
+      "
+
+  api:
+    image: ${POSTQUEUE_IMAGE:-ghcr.io/gabrielnasan/postqueue:latest}
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
+      LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
+      MEDIA_CLEANUP_POLICY: ${MEDIA_CLEANUP_POLICY:-none}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-http://localhost:9000/postqueue-media}
+      S3_BUCKET: ${S3_BUCKET:-postqueue-media}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin123}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./media:/app/media
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    image: ${POSTQUEUE_IMAGE:-ghcr.io/gabrielnasan/postqueue:latest}
+    restart: unless-stopped
+    command: celery -A worker.celery_app:celery_app worker --loglevel=info
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
+      LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
+      MEDIA_CLEANUP_POLICY: ${MEDIA_CLEANUP_POLICY:-none}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-http://localhost:9000/postqueue-media}
+      S3_BUCKET: ${S3_BUCKET:-postqueue-media}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin123}
+    volumes:
+      - ./media:/app/media
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  beat:
+    image: ${POSTQUEUE_IMAGE:-ghcr.io/gabrielnasan/postqueue:latest}
+    restart: unless-stopped
+    command: celery -A worker.celery_app:celery_app beat --loglevel=info
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
+      LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
+      LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
+      MEDIA_CLEANUP_POLICY: ${MEDIA_CLEANUP_POLICY:-none}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-http://minio:9000}
+      S3_PUBLIC_BASE_URL: ${S3_PUBLIC_BASE_URL:-http://localhost:9000/postqueue-media}
+      S3_BUCKET: ${S3_BUCKET:-postqueue-media}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin123}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "--url", "http://api:8000"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  cloudflared-named:
+    image: cloudflare/cloudflared:latest
+    profiles: ["tunnel-named"]
+    restart: unless-stopped
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  minio_data:
