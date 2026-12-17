@@ -883,7 +883,7 @@
               : `<div class="empty-state">
                   <h3>Nenhuma conta conectada</h3>
                   <p>Conecte sua conta Business ou Creator pelo Instagram Login oficial.</p>
-                  <a class="btn btn-primary btn-sm" href="/auth/instagram/login">+ Conectar com a Meta</a>
+                  <button type="button" class="btn btn-primary btn-sm" data-connect-meta="token">+ Conectar com a Meta</button>
                 </div>`
           }
         </div>
@@ -1133,7 +1133,7 @@
                 : `<div class="empty-state">
                     <h3>Conecte uma conta primeiro</h3>
                     <p>Só contas Business ou Creator do Instagram publicam pela API oficial.</p>
-                    <a class="btn btn-primary btn-sm" href="/auth/instagram/login">+ Conectar com a Meta</a>
+                    <button type="button" class="btn btn-primary btn-sm" data-connect-meta="token">+ Conectar com a Meta</button>
                   </div>`
             }
           </div>
@@ -1740,8 +1740,11 @@
                             <button type="button" class="section-link" data-acc-perms="${escapeHtml(acc.username)}">Ver detalhes ↗</button>
                           </div>
                         </div>
-                        <div style="display:flex;align-items:center;justify-content:space-between;">
-                          <a class="btn btn-secondary btn-sm" href="/auth/instagram/login">⚙ Gerenciar conexão</a>
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                          <div class="toolbar-group">
+                            <button type="button" class="btn btn-secondary btn-sm" data-acc-manage="${escapeHtml(acc.id)}">⚙ Gerenciar conexão</button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-acc-quota="${escapeHtml(acc.id)}">Cota ao vivo</button>
+                          </div>
                           <button type="button" class="btn btn-secondary btn-icon" data-acc-filter="${escapeHtml(acc.id)}" title="Ver posts da conta">···</button>
                         </div>
                       </div>
@@ -1759,8 +1762,8 @@
       <div class="section-head">
         <h2 class="section-title">Adicionar uma conta</h2>
         <div class="toolbar-group">
-          <button type="button" class="btn btn-secondary" id="accounts-go-settings">Configurar credenciais Meta</button>
-          <a class="btn btn-primary" href="/auth/instagram/login">+ Conectar com a Meta</a>
+          <button type="button" class="btn btn-secondary" id="accounts-go-settings">Configurar OAuth</button>
+          <button type="button" class="btn btn-primary" data-connect-meta="token">+ Conectar com a Meta</button>
         </div>
       </div>
 
@@ -1785,6 +1788,12 @@
 
     root.querySelectorAll("[data-acc-perms]").forEach((btn) => {
       btn.onclick = () => openPermissionsModal(btn.getAttribute("data-acc-perms"));
+    });
+    root.querySelectorAll("[data-acc-manage]").forEach((btn) => {
+      btn.onclick = () => openManageAccountModal(btn.getAttribute("data-acc-manage"));
+    });
+    root.querySelectorAll("[data-acc-quota]").forEach((btn) => {
+      btn.onclick = () => checkLiveAccountQuota(btn.getAttribute("data-acc-quota"));
     });
     root.querySelectorAll("[data-acc-filter]").forEach((btn) => {
       btn.onclick = () => {
@@ -2362,16 +2371,16 @@
 
           <div class="form-grid-2">
             <div class="field-group">
-              <label class="field-label" for="cfg-meta-id">Meta App ID</label>
-              <input id="cfg-meta-id" class="text-input" type="text" value="${escapeHtml(f.metaAppId)}" placeholder="ID do aplicativo Instagram na Meta" autocomplete="off" />
+              <label class="field-label" for="cfg-meta-id">Instagram App ID</label>
+              <input id="cfg-meta-id" class="text-input" type="text" value="${escapeHtml(f.metaAppId)}" placeholder="ID em Instagram → API setup with Instagram business login" autocomplete="off" />
             </div>
 
             <div class="field-group">
               <label class="field-label" for="cfg-meta-secret">
-                <span>Meta App Secret</span>
+                <span>Instagram App Secret</span>
                 ${f.hasMetaSecret ? `<span class="pill pill-active" style="padding:2px 8px;font-size:11px;"><span class="pill-dot"></span>Secret salvo</span>` : ""}
               </label>
-              <input id="cfg-meta-secret" class="text-input" type="password" value="${escapeHtml(f.metaAppSecret)}" placeholder="${f.hasMetaSecret ? "•••••••• (criptografado no banco)" : "Cole o App Secret da Meta"}" autocomplete="new-password" />
+              <input id="cfg-meta-secret" class="text-input" type="password" value="${escapeHtml(f.metaAppSecret)}" placeholder="${f.hasMetaSecret ? "•••••••• (criptografado no banco)" : "App Secret do Instagram na Meta"}" autocomplete="new-password" />
             </div>
 
             <div class="field-group">
@@ -2389,7 +2398,7 @@
           </div>
 
           <div class="toolbar-row" style="margin-top:18px;margin-bottom:0;">
-            <span class="field-hint">Os segredos são criptografados com Fernet no PostgreSQL e nunca voltam em texto claro.</span>
+            <span class="field-hint">Os segredos são criptografados com Fernet no PostgreSQL. Também é possível conectar direto com o Token gerado no painel da Meta.</span>
             <div class="toolbar-group">
               <button type="button" class="btn btn-secondary" id="cfg-test-meta-btn"${f.testingMeta ? " disabled" : ""}>
                 ${f.testingMeta ? "Validando..." : "Testar configuração"}
@@ -2397,7 +2406,7 @@
               <button type="button" class="btn btn-secondary" id="cfg-save-meta-btn"${f.savingMeta ? " disabled" : ""}>
                 ${f.savingMeta ? "Salvando..." : "Salvar Meta"}
               </button>
-              <a class="btn btn-primary" href="/auth/instagram/login">+ Conectar Instagram</a>
+              <button type="button" class="btn btn-primary" data-connect-meta="token">+ Conectar Instagram</button>
             </div>
           </div>
 
@@ -2573,6 +2582,239 @@
       } finally {
         f.savingMeta = false;
         render();
+      }
+    };
+  }
+
+  function openConnectMetaModal(initialTab = "token") {
+    let activeTab = initialTab === "oauth" ? "oauth" : "token";
+    let tokenValue = "";
+    let expiresDays = 60;
+    let errorMsg = "";
+    let busy = false;
+    const f = state.integrationForm;
+
+    const modal = document.getElementById("modal-root");
+    modal.className = "modal-backdrop";
+
+    const draw = () => {
+      modal.innerHTML = `
+        <div class="modal-card">
+          <div class="modal-head">
+            <div>
+              <div class="mono-caption" style="margin-bottom:4px;">INSTAGRAM LOGIN OFICIAL</div>
+              <h2 class="section-title">Conectar conta do Instagram</h2>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="modal-close-btn">Fechar</button>
+          </div>
+
+          <div class="format-tabs" style="grid-template-columns:1fr 1fr;margin-bottom:16px;">
+            <button type="button" class="format-tab${activeTab === "token" ? " active" : ""}" data-meta-tab="token">Token oficial da Meta</button>
+            <button type="button" class="format-tab${activeTab === "oauth" ? " active" : ""}" data-meta-tab="oauth">OAuth (Instagram Login)</button>
+          </div>
+
+          ${
+            activeTab === "token"
+              ? `
+                <div class="panel-card" style="background:var(--stone);margin-bottom:14px;padding:12px 14px;">
+                  <div style="font-size:12.5px;line-height:1.55;">
+                    <strong>1.</strong> No painel da Meta (<code>developers.facebook.com</code>), abra <strong>Instagram → API setup with Instagram business login</strong>.<br/>
+                    <strong>2.</strong> Clique em <strong>Generate token</strong> na sua conta <strong>Business ou Creator</strong> e autorize.<br/>
+                    <strong>3.</strong> Cole o token abaixo para validar na API oficial e salvar criptografado no PostgreSQL.
+                  </div>
+                </div>
+                <div class="field-group" style="margin-bottom:12px;">
+                  <label class="field-label" for="meta-direct-token-input">Token gerado na Meta</label>
+                  <input id="meta-direct-token-input" class="text-input" type="password" value="${escapeHtml(tokenValue)}" placeholder="IGAA..." autocomplete="off" />
+                </div>
+                <div class="field-group" style="margin-bottom:16px;">
+                  <label class="field-label" for="meta-token-days-input">Validade estimada (dias)</label>
+                  <input id="meta-token-days-input" class="text-input" type="number" min="1" max="90" value="${expiresDays}" />
+                </div>
+                <div class="toolbar-group" style="justify-content:flex-end;">
+                  <button type="button" class="btn btn-primary" id="meta-token-submit-btn"${busy ? " disabled" : ""}>
+                    ${busy ? "Validando na Meta..." : "Validar e conectar conta"}
+                  </button>
+                </div>
+              `
+              : `
+                <div class="form-grid-2" style="margin-bottom:12px;">
+                  <div class="field-group">
+                    <label class="field-label" for="modal-meta-id">Instagram App ID</label>
+                    <input id="modal-meta-id" class="text-input" type="text" value="${escapeHtml(f.metaAppId)}" placeholder="ID do app Instagram" autocomplete="off" />
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="modal-meta-secret">
+                      <span>Instagram App Secret</span>
+                      ${f.hasMetaSecret ? `<span class="pill pill-active" style="padding:2px 8px;font-size:11px;"><span class="pill-dot"></span>Salvo</span>` : ""}
+                    </label>
+                    <input id="modal-meta-secret" class="text-input" type="password" value="${escapeHtml(f.metaAppSecret)}" placeholder="${f.hasMetaSecret ? "•••••••• (mantido)" : "App Secret do Instagram"}" autocomplete="new-password" />
+                  </div>
+                </div>
+                <div class="field-group" style="margin-bottom:12px;">
+                  <label class="field-label" for="modal-meta-redirect">Redirect URI (cadastre exatamente esta URL na Meta)</label>
+                  <div class="input-with-btn">
+                    <input id="modal-meta-redirect" class="text-input" type="url" value="${escapeHtml(f.metaRedirectUri)}" />
+                    <button type="button" class="btn btn-secondary btn-sm" id="modal-use-origin-btn">Usar URL atual</button>
+                  </div>
+                </div>
+                <div class="toolbar-group" style="justify-content:flex-end;">
+                  <button type="button" class="btn btn-primary" id="meta-oauth-launch-btn"${busy ? " disabled" : ""}>
+                    ${busy ? "Salvando..." : "Salvar e abrir Instagram Login"}
+                  </button>
+                </div>
+              `
+          }
+
+          ${errorMsg ? `<div class="test-result-box err">${escapeHtml(errorMsg)}</div>` : ""}
+        </div>
+      `;
+
+      document.getElementById("modal-close-btn").onclick = closeModal;
+      modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+      modal.querySelectorAll("[data-meta-tab]").forEach((btn) => {
+        btn.onclick = () => {
+          activeTab = btn.getAttribute("data-meta-tab");
+          errorMsg = "";
+          draw();
+        };
+      });
+
+      if (activeTab === "token") {
+        const tokInput = document.getElementById("meta-direct-token-input");
+        const daysInput = document.getElementById("meta-token-days-input");
+        tokInput.oninput = (e) => { tokenValue = e.target.value; };
+        daysInput.onchange = (e) => { expiresDays = Number(e.target.value) || 60; };
+        document.getElementById("meta-token-submit-btn").onclick = async () => {
+          if (state.demoMode) {
+            errorMsg = "Saia do modo demonstração para conectar uma conta real.";
+            draw();
+            return;
+          }
+          if (!tokenValue.trim()) {
+            errorMsg = "Cole o token gerado no painel da Meta.";
+            draw();
+            return;
+          }
+          busy = true;
+          errorMsg = "";
+          draw();
+          try {
+            const acc = await apiJson("/auth/instagram/token", {
+              method: "POST",
+              body: JSON.stringify({
+                access_token: tokenValue.trim(),
+                expires_in_days: expiresDays,
+              }),
+            });
+            closeModal();
+            showToast(`Conta @${acc.username} conectada com sucesso!`);
+            await loadAllData();
+            navigate("accounts");
+          } catch (err) {
+            errorMsg = err.message;
+            busy = false;
+            draw();
+          }
+        };
+      } else {
+        document.getElementById("modal-meta-id").oninput = (e) => { f.metaAppId = e.target.value; };
+        document.getElementById("modal-meta-secret").oninput = (e) => { f.metaAppSecret = e.target.value; };
+        document.getElementById("modal-meta-redirect").oninput = (e) => { f.metaRedirectUri = e.target.value; };
+        document.getElementById("modal-use-origin-btn").onclick = () => {
+          f.metaRedirectUri = `${window.location.origin}/auth/instagram/callback`;
+          draw();
+        };
+        document.getElementById("meta-oauth-launch-btn").onclick = async () => {
+          if (state.demoMode) {
+            errorMsg = "Saia do modo demonstração para iniciar o Instagram Login.";
+            draw();
+            return;
+          }
+          if (!f.metaAppId.trim() || (!f.metaAppSecret.trim() && !f.hasMetaSecret)) {
+            errorMsg = "Informe o Instagram App ID e o Instagram App Secret.";
+            draw();
+            return;
+          }
+          busy = true;
+          errorMsg = "";
+          draw();
+          try {
+            const updated = await apiJson("/integrations/config", {
+              method: "PUT",
+              body: JSON.stringify(buildMetaPayload()),
+            });
+            syncIntegrationForm(updated);
+            window.location.href = "/auth/instagram/login";
+          } catch (err) {
+            errorMsg = err.message;
+            busy = false;
+            draw();
+          }
+        };
+      }
+    };
+
+    draw();
+  }
+
+  async function checkLiveAccountQuota(accountId) {
+    if (state.demoMode) {
+      showToast("Modo demonstração: cota ao vivo requer conta real conectada.");
+      return;
+    }
+    try {
+      const q = await apiJson(`/auth/accounts/${accountId}/quota`);
+      showToast(`Cota @${q.username}: ${q.quota_usage} / ${q.quota_total} usadas (${q.remaining} restantes).`);
+    } catch (err) {
+      showToast(`Erro ao consultar cota: ${err.message}`, true);
+    }
+  }
+
+  function openManageAccountModal(accountId) {
+    const acc = state.accounts.find((a) => a.id === accountId);
+    if (!acc) return;
+    const modal = document.getElementById("modal-root");
+    modal.className = "modal-backdrop";
+    modal.innerHTML = `
+      <div class="modal-card">
+        <div class="modal-head">
+          <div>
+            <div class="mono-caption" style="margin-bottom:4px;">CONTA CONECTADA</div>
+            <h2 class="section-title">@${escapeHtml(acc.username)}</h2>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="modal-close-btn">Fechar</button>
+        </div>
+        <div class="profile-meta-list" style="margin-bottom:16px;">
+          <div class="profile-meta-row"><span class="profile-meta-label">Tipo de conta</span><strong>${escapeHtml(acc.account_type)}</strong></div>
+          <div class="profile-meta-row"><span class="profile-meta-label">IG User ID</span><code>${escapeHtml(acc.ig_user_id)}</code></div>
+          <div class="profile-meta-row"><span class="profile-meta-label">Token válido até</span><strong>${formatShortDateTime(acc.token_expires_at)}</strong></div>
+        </div>
+        <div class="toolbar-group" style="justify-content:space-between;">
+          <button type="button" class="btn btn-secondary btn-sm" id="manage-acc-disconnect" style="color:var(--error);">Desconectar conta</button>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-secondary btn-sm" id="manage-acc-quota">Testar cota ao vivo</button>
+            <button type="button" class="btn btn-primary btn-sm" id="manage-acc-reconnect">Atualizar token</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.getElementById("modal-close-btn").onclick = closeModal;
+    modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+    document.getElementById("manage-acc-quota").onclick = () => checkLiveAccountQuota(acc.id);
+    document.getElementById("manage-acc-reconnect").onclick = () => openConnectMetaModal("token");
+    document.getElementById("manage-acc-disconnect").onclick = async () => {
+      if (state.demoMode) {
+        showToast("Modo demonstração.");
+        return;
+      }
+      try {
+        await apiJson(`/auth/accounts/${acc.id}`, { method: "DELETE" });
+        closeModal();
+        showToast(`Conta @${acc.username} removida.`);
+        await loadAllData();
+      } catch (err) {
+        showToast(`Erro ao remover conta: ${err.message}`, true);
       }
     };
   }
@@ -2827,6 +3069,13 @@
     });
     document.querySelectorAll("[data-quick-compose]").forEach((btn) => {
       btn.onclick = () => navigate("composer");
+    });
+    document.addEventListener("click", (e) => {
+      const connectBtn = e.target.closest("[data-connect-meta]");
+      if (connectBtn) {
+        e.preventDefault();
+        openConnectMetaModal(connectBtn.getAttribute("data-connect-meta") || "token");
+      }
     });
     document.getElementById("workspace-switcher").onclick = () => navigate("accounts");
 

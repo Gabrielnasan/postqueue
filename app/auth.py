@@ -8,17 +8,19 @@ from urllib.parse import quote
 from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.config import Settings
 from app.db import get_db_conn
 from app.logging import redact_secrets
 from app.meta import MetaAPIError, MetaInstagramClient, UnsupportedAccountTypeError
 from app.security import (
+    TokenDecryptionError,
     TokenEncryptionError,
     create_oauth_state,
+    decrypt_token,
     encrypt_token,
     verify_oauth_state,
 )
@@ -42,6 +44,24 @@ class AccountResponse(BaseModel):
     token_expires_at: datetime
     created_at: datetime
     updated_at: datetime
+
+
+class ConnectTokenRequest(BaseModel):
+    """Payload to connect an Instagram account using an official Meta access token."""
+
+    access_token: str
+    expires_in_days: int = Field(default=60, ge=1, le=90)
+
+
+class AccountQuotaResponse(BaseModel):
+    """Live Instagram content publishing quota summary for a connected account."""
+
+    account_id: UUID
+    username: str
+    quota_usage: int
+    quota_total: int
+    remaining: int
+    quota_duration: int | None = None
 
 
 async def upsert_account(
@@ -153,18 +173,70 @@ async def update_account_token(
     return cursor.rowcount > 0
 
 
+async def get_account_for_verification(
+    conn: psycopg.AsyncConnection[dict[str, Any]],
+    account_id: UUID,
+) -> dict[str, Any] | None:
+    """Fetch an account row including encrypted token for quota/profile checks."""
+    cursor = await conn.execute(
+        """
+        SELECT
+            id,
+            ig_user_id,
+            username,
+            account_type,
+            access_token_enc,
+            token_expires_at
+        FROM accounts
+        WHERE id = %s
+        """,
+        (account_id,),
+    )
+    return await cursor.fetchone()
+
+
+async def delete_account(
+    conn: psycopg.AsyncConnection[dict[str, Any]],
+    account_id: UUID,
+) -> bool:
+    """Delete a connected Instagram account and its cascaded posts."""
+    cursor = await conn.execute(
+        "DELETE FROM accounts WHERE id = %s",
+        (account_id,),
+    )
+    return cursor.rowcount > 0
+
+
 async def get_app_settings(request: Request) -> Settings:
     """Retrieve effective runtime settings overlaid from PostgreSQL when available."""
     return await get_effective_settings(request)
 
 
+def build_token_verify_client(settings: Settings) -> MetaInstagramClient:
+    """Build a MetaInstagramClient configured with the active Graph API version."""
+    return MetaInstagramClient(
+        app_id=settings.meta_app_id.strip(),
+        app_secret=settings.meta_app_secret.get_secret_value().strip(),
+        redirect_uri=settings.meta_redirect_uri,
+        api_version=settings.meta_api_version,
+    )
+
+
 def get_meta_client(
+    request: Request,
     settings: Annotated[Settings, Depends(get_app_settings)],
 ) -> MetaInstagramClient:
-    """Build a configured MetaInstagramClient or return 503 if credentials are missing."""
+    """Build a configured MetaInstagramClient or redirect/503 if credentials are missing."""
     app_id = settings.meta_app_id.strip()
     app_secret = settings.meta_app_secret.get_secret_value().strip()
     if not is_configured_value(app_id) or not is_configured_value(app_secret):
+        if _wants_html(request):
+            msg = quote("Configure o Instagram App ID e App Secret antes de usar o OAuth")
+            raise HTTPException(
+                status_code=status.HTTP_302_FOUND,
+                detail="Instagram OAuth is not configured",
+                headers={"Location": f"/?oauth_error={msg}#settings"},
+            )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Instagram OAuth is not configured",
@@ -345,6 +417,69 @@ async def instagram_callback(
     return response
 
 
+@router.post(
+    "/instagram/token",
+    status_code=status.HTTP_201_CREATED,
+    response_model=AccountResponse,
+)
+async def connect_with_official_token(
+    payload: ConnectTokenRequest,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    conn: Annotated[psycopg.AsyncConnection[dict[str, Any]], Depends(get_db_conn)],
+) -> AccountResponse:
+    """Validate an official Meta long-lived Instagram Login token and save the account."""
+    clean_token = payload.access_token.strip()
+    if not clean_token:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Access token cannot be empty",
+        )
+
+    encryption_key = _get_encryption_key(settings)
+    client = build_token_verify_client(settings)
+
+    try:
+        profile = await client.get_user_profile(clean_token)
+    except UnsupportedAccountTypeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except MetaAPIError as exc:
+        code = (
+            status.HTTP_400_BAD_REQUEST
+            if exc.status_code in {400, 401, 403}
+            else status.HTTP_502_BAD_GATEWAY
+        )
+        raise HTTPException(status_code=code, detail=f"Meta API error: {exc}") from exc
+
+    try:
+        encrypted_token = encrypt_token(clean_token, encryption_key)
+    except TokenEncryptionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Invalid token encryption key configuration",
+        ) from exc
+
+    token_expires_at = datetime.now(UTC) + timedelta(days=payload.expires_in_days)
+    async with conn.transaction():
+        account_row = await upsert_account(
+            conn,
+            ig_user_id=profile.ig_user_id,
+            username=profile.username,
+            account_type=profile.account_type,
+            access_token_enc=encrypted_token,
+            token_expires_at=token_expires_at,
+        )
+
+    logger.info(
+        "Connected Instagram account via token id=%s account_type=%s",
+        account_row["id"],
+        account_row["account_type"],
+    )
+    return AccountResponse.model_validate(account_row)
+
+
 @router.get("/accounts", response_model=list[AccountResponse])
 async def get_accounts(
     conn: Annotated[psycopg.AsyncConnection[dict[str, Any]], Depends(get_db_conn)],
@@ -352,3 +487,67 @@ async def get_accounts(
     """List connected Instagram accounts without exposing stored access tokens."""
     rows = await list_accounts(conn)
     return [AccountResponse.model_validate(row) for row in rows]
+
+
+@router.get("/accounts/{account_id}/quota", response_model=AccountQuotaResponse)
+async def get_account_quota(
+    account_id: UUID,
+    settings: Annotated[Settings, Depends(get_app_settings)],
+    conn: Annotated[psycopg.AsyncConnection[dict[str, Any]], Depends(get_db_conn)],
+) -> AccountQuotaResponse:
+    """Query live Instagram content_publishing_limit quota for a connected account."""
+    account = await get_account_for_verification(conn, account_id)
+    if account is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account not found",
+        )
+
+    if account["token_expires_at"] <= datetime.now(UTC):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Instagram access token has expired; reconnect account",
+        )
+
+    encryption_key = _get_encryption_key(settings)
+    try:
+        access_token = decrypt_token(account["access_token_enc"], encryption_key)
+    except TokenDecryptionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to decrypt account access token",
+        ) from exc
+
+    client = build_token_verify_client(settings)
+    try:
+        limit = await client.get_content_publishing_limit(account["ig_user_id"], access_token)
+    except MetaAPIError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Meta API error: {exc}",
+        ) from exc
+
+    return AccountQuotaResponse(
+        account_id=account["id"],
+        username=account["username"],
+        quota_usage=limit.quota_usage,
+        quota_total=limit.quota_total,
+        remaining=limit.remaining,
+        quota_duration=limit.quota_duration,
+    )
+
+
+@router.delete("/accounts/{account_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_account(
+    account_id: UUID,
+    conn: Annotated[psycopg.AsyncConnection[dict[str, Any]], Depends(get_db_conn)],
+) -> Response:
+    """Disconnect and delete a connected Instagram account."""
+    async with conn.transaction():
+        deleted = await delete_account(conn, account_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Account not found",
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

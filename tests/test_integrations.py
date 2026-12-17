@@ -9,6 +9,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+import app.auth as auth_module
 import app.integrations as integrations_module
 import app.main as main_module
 from app.auth import OAUTH_STATE_COOKIE_NAME, get_meta_client
@@ -25,8 +26,9 @@ from app.settings_store import (
 
 
 class _CursorStub:
-    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+    def __init__(self, rows: list[dict[str, Any]] | None = None, rowcount: int = 0) -> None:
         self._rows = rows or []
+        self.rowcount = rowcount
 
     async def fetchall(self) -> list[dict[str, Any]]:
         return self._rows
@@ -82,6 +84,17 @@ class _RuntimeSettingsConn:
             }
             self.accounts.append(row)
             return _CursorStub([row])
+
+        if normalized.startswith("DELETE FROM accounts") and params is not None:
+            target_id = params[0]
+            before = len(self.accounts)
+            self.accounts = [acc for acc in self.accounts if acc["id"] != target_id]
+            return _CursorStub(rowcount=before - len(self.accounts))
+
+        if "FROM accounts WHERE id = %s" in normalized and params is not None:
+            target_id = params[0]
+            matches = [acc for acc in self.accounts if acc["id"] == target_id]
+            return _CursorStub(matches)
 
         return _CursorStub()
 
@@ -397,3 +410,175 @@ def test_instagram_callback_redirects_browser_accept_html_and_returns_json_for_a
     )
     assert api_resp.status_code == 200
     assert api_resp.json()["username"] == "meuestudio"
+
+
+def test_instagram_login_redirects_browser_when_unconfigured() -> None:
+    settings = Settings(
+        app_env="test",
+        auto_migrate=False,
+        token_encryption_key=generate_encryption_key(),
+        meta_app_id="",
+        meta_app_secret="",
+    )
+    application = create_app(settings)
+    client = TestClient(application)
+
+    browser_resp = client.get(
+        "/auth/instagram/login",
+        headers={"Accept": "text/html,application/xhtml+xml"},
+        follow_redirects=False,
+    )
+    assert browser_resp.status_code == 302
+    assert "#settings" in browser_resp.headers["location"]
+    assert "oauth_error=" in browser_resp.headers["location"]
+
+    api_resp = client.get(
+        "/auth/instagram/login",
+        headers={"Accept": "application/json"},
+    )
+    assert api_resp.status_code == 503
+
+
+def test_connect_with_official_token_encrypts_and_rejects_personal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enc_key = generate_encryption_key()
+    conn = _RuntimeSettingsConn()
+    settings = Settings(
+        app_env="test",
+        auto_migrate=False,
+        token_encryption_key=enc_key,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        token = request.url.params.get("access_token", "")
+        if token == "IGAA_CREATOR_TOKEN_123":
+            return httpx.Response(
+                200,
+                json={
+                    "user_id": "178410001",
+                    "username": "criador.oficial",
+                    "account_type": "MEDIA_CREATOR",
+                },
+            )
+        if token == "IGAA_PERSONAL_TOKEN":
+            return httpx.Response(
+                200,
+                json={
+                    "user_id": "178410002",
+                    "username": "conta.pessoal",
+                    "account_type": "PERSONAL",
+                },
+            )
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Invalid OAuth access token.", "code": 190}},
+        )
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        auth_module,
+        "build_token_verify_client",
+        lambda _s: MetaInstagramClient(
+            app_id="",
+            app_secret="",
+            redirect_uri="http://localhost:8000/auth/instagram/callback",
+            transport=transport,
+        ),
+    )
+
+    application = create_app(settings)
+    application.dependency_overrides[get_db_conn] = lambda: conn
+    client = TestClient(application)
+
+    ok_resp = client.post(
+        "/auth/instagram/token",
+        json={"access_token": "IGAA_CREATOR_TOKEN_123", "expires_in_days": 60},
+    )
+    assert ok_resp.status_code == 201
+    assert ok_resp.json()["username"] == "criador.oficial"
+    assert ok_resp.json()["account_type"] == "creator"
+    assert "IGAA_CREATOR_TOKEN_123" not in ok_resp.text
+    assert len(conn.accounts) == 1
+    assert (
+        decrypt_token(conn.accounts[0]["access_token_enc"], enc_key)
+        == "IGAA_CREATOR_TOKEN_123"
+    )
+
+    personal_resp = client.post(
+        "/auth/instagram/token",
+        json={"access_token": "IGAA_PERSONAL_TOKEN"},
+    )
+    assert personal_resp.status_code == 400
+    assert len(conn.accounts) == 1
+
+    bad_resp = client.post(
+        "/auth/instagram/token",
+        json={"access_token": "IGAA_EXPIRED_BAD"},
+    )
+    assert bad_resp.status_code == 400
+    assert "Invalid OAuth access token." in bad_resp.json()["detail"]
+
+
+def test_account_quota_and_delete_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enc_key = generate_encryption_key()
+    conn = _RuntimeSettingsConn()
+    settings = Settings(
+        app_env="test",
+        auto_migrate=False,
+        token_encryption_key=enc_key,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/me"):
+            return httpx.Response(
+                200,
+                json={"user_id": "1784199", "username": "studio.reels", "account_type": "BUSINESS"},
+            )
+        if request.url.path.endswith("/content_publishing_limit"):
+            return httpx.Response(
+                200,
+                json={"data": [{"quota_usage": 3, "config": {"quota_total": 50}}]},
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        auth_module,
+        "build_token_verify_client",
+        lambda _s: MetaInstagramClient(
+            app_id="",
+            app_secret="",
+            redirect_uri="http://localhost:8000/auth/instagram/callback",
+            transport=transport,
+        ),
+    )
+
+    application = create_app(settings)
+    application.dependency_overrides[get_db_conn] = lambda: conn
+    client = TestClient(application)
+
+    created = client.post("/auth/instagram/token", json={"access_token": "IGAA_QUOTA_SECRET"})
+    assert created.status_code == 201
+    account_id = created.json()["id"]
+
+    quota_resp = client.get(f"/auth/accounts/{account_id}/quota")
+    assert quota_resp.status_code == 200
+    assert quota_resp.json() == {
+        "account_id": account_id,
+        "username": "studio.reels",
+        "quota_usage": 3,
+        "quota_total": 50,
+        "remaining": 47,
+        "quota_duration": None,
+    }
+    assert "IGAA_QUOTA_SECRET" not in quota_resp.text
+
+    del_resp = client.delete(f"/auth/accounts/{account_id}")
+    assert del_resp.status_code == 204
+    assert len(conn.accounts) == 0
+
+    del_missing = client.delete(f"/auth/accounts/{account_id}")
+    assert del_missing.status_code == 404
