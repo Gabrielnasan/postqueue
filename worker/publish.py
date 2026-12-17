@@ -22,6 +22,7 @@ from app.meta import (
     PublishingQuotaExceededError,
 )
 from app.security import TokenDecryptionError, decrypt_token
+from app.settings_store import resolve_effective_settings_from_conn
 from app.storage import (
     InvalidMediaKeyError,
     LocalMediaStorage,
@@ -659,14 +660,14 @@ async def publish_post_async(
     media_storage: S3MediaStorage | LocalMediaStorage | None = None,
 ) -> PublishResult:
     """Claim and publish a single scheduled Reel post idempotently."""
-    client = meta_client or MetaInstagramClient(
-        app_id=settings.meta_app_id,
-        app_secret=settings.meta_app_secret.get_secret_value(),
-        redirect_uri=settings.meta_redirect_uri,
-        api_version=settings.meta_api_version,
-    )
-
     async def _run_with_conn(active_conn: psycopg.AsyncConnection[dict[str, Any]]) -> PublishResult:
+        effective_settings, _ = await resolve_effective_settings_from_conn(active_conn, settings)
+        effective_client = meta_client or MetaInstagramClient(
+            app_id=effective_settings.meta_app_id,
+            app_secret=effective_settings.meta_app_secret.get_secret_value(),
+            redirect_uri=effective_settings.meta_redirect_uri,
+            api_version=effective_settings.meta_api_version,
+        )
         async with active_conn.transaction():
             claimed = await claim_post_for_publish(active_conn, post_id)
         if claimed is None:
@@ -679,8 +680,8 @@ async def publish_post_async(
         return await _publish_claimed_post(
             active_conn,
             claimed=claimed,
-            settings=settings,
-            client=client,
+            settings=effective_settings,
+            client=effective_client,
             retry_attempt=retry_attempt,
             max_retries=max_retries,
             sleep_fn=sleep_fn,

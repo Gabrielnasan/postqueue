@@ -4,6 +4,7 @@ import hmac
 import logging
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 from uuid import UUID
 
 import psycopg
@@ -21,6 +22,7 @@ from app.security import (
     encrypt_token,
     verify_oauth_state,
 )
+from app.settings_store import get_effective_settings, is_configured_value
 
 logger = logging.getLogger(__name__)
 
@@ -151,9 +153,9 @@ async def update_account_token(
     return cursor.rowcount > 0
 
 
-def get_app_settings(request: Request) -> Settings:
-    """Retrieve application settings stored on app state."""
-    return request.app.state.settings
+async def get_app_settings(request: Request) -> Settings:
+    """Retrieve effective runtime settings overlaid from PostgreSQL when available."""
+    return await get_effective_settings(request)
 
 
 def get_meta_client(
@@ -162,7 +164,7 @@ def get_meta_client(
     """Build a configured MetaInstagramClient or return 503 if credentials are missing."""
     app_id = settings.meta_app_id.strip()
     app_secret = settings.meta_app_secret.get_secret_value().strip()
-    if not app_id or not app_secret:
+    if not is_configured_value(app_id) or not is_configured_value(app_secret):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Instagram OAuth is not configured",
@@ -185,8 +187,22 @@ def _get_encryption_key(settings: Settings) -> str:
     return key
 
 
-def _error_response(status_code: int, detail: str) -> JSONResponse:
-    response = JSONResponse(status_code=status_code, content={"detail": detail})
+def _wants_html(request: Request) -> bool:
+    return "text/html" in request.headers.get("accept", "").lower()
+
+
+def _callback_error_response(
+    request: Request,
+    status_code: int,
+    detail: str,
+) -> JSONResponse | RedirectResponse:
+    if _wants_html(request):
+        response: JSONResponse | RedirectResponse = RedirectResponse(
+            url=f"/?oauth_error={quote(detail)}#accounts",
+            status_code=status.HTTP_302_FOUND,
+        )
+    else:
+        response = JSONResponse(status_code=status_code, content={"detail": detail})
     response.delete_cookie(OAUTH_STATE_COOKIE_NAME, path=OAUTH_STATE_COOKIE_PATH)
     return response
 
@@ -231,24 +247,27 @@ async def instagram_callback(
     error: str | None = None,
     error_description: str | None = None,
     error_reason: str | None = None,
-) -> JSONResponse:
+) -> JSONResponse | RedirectResponse:
     """Handle Instagram OAuth callback, validate account type, and store encrypted token."""
     if error:
         reason = redact_secrets(error_description or error_reason or error)
-        return _error_response(
+        return _callback_error_response(
+            request,
             status.HTTP_400_BAD_REQUEST,
             f"Instagram authorization failed: {reason}",
         )
 
     if not code or not code.strip() or not state or not state.strip():
-        return _error_response(
+        return _callback_error_response(
+            request,
             status.HTTP_400_BAD_REQUEST,
             "Missing OAuth code or state",
         )
 
     encryption_key = settings.token_encryption_key.get_secret_value().strip()
     if not encryption_key:
-        return _error_response(
+        return _callback_error_response(
+            request,
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Token encryption key is not configured",
         )
@@ -263,7 +282,8 @@ async def instagram_callback(
             max_age_seconds=settings.oauth_state_ttl_seconds,
         )
     ):
-        return _error_response(
+        return _callback_error_response(
+            request,
             status.HTTP_400_BAD_REQUEST,
             "Invalid or expired OAuth state",
         )
@@ -273,19 +293,24 @@ async def instagram_callback(
         long_token = await meta_client.exchange_for_long_lived_token(short_token.access_token)
         profile = await meta_client.get_user_profile(long_token.access_token)
     except UnsupportedAccountTypeError as exc:
-        return _error_response(status.HTTP_400_BAD_REQUEST, str(exc))
+        return _callback_error_response(request, status.HTTP_400_BAD_REQUEST, str(exc))
     except MetaAPIError as exc:
         logger.warning(
             "Instagram OAuth callback failed with Meta API error (status=%s code=%s)",
             exc.status_code,
             exc.error_code,
         )
-        return _error_response(status.HTTP_502_BAD_GATEWAY, f"Meta API error: {exc}")
+        return _callback_error_response(
+            request,
+            status.HTTP_502_BAD_GATEWAY,
+            f"Meta API error: {exc}",
+        )
 
     try:
         encrypted_token = encrypt_token(long_token.access_token, encryption_key)
     except TokenEncryptionError:
-        return _error_response(
+        return _callback_error_response(
+            request,
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Invalid token encryption key configuration",
         )
@@ -308,8 +333,14 @@ async def instagram_callback(
         account_row["account_type"],
     )
 
-    payload = AccountResponse.model_validate(account_row).model_dump(mode="json")
-    response = JSONResponse(status_code=status.HTTP_200_OK, content=payload)
+    if _wants_html(request):
+        response: JSONResponse | RedirectResponse = RedirectResponse(
+            url=f"/?connected={quote(profile.username)}#accounts",
+            status_code=status.HTTP_302_FOUND,
+        )
+    else:
+        payload = AccountResponse.model_validate(account_row).model_dump(mode="json")
+        response = JSONResponse(status_code=status.HTTP_200_OK, content=payload)
     response.delete_cookie(OAUTH_STATE_COOKIE_NAME, path=OAUTH_STATE_COOKIE_PATH)
     return response
 

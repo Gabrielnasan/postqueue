@@ -18,6 +18,7 @@ from app.security import (
     decrypt_token,
     encrypt_token,
 )
+from app.settings_store import resolve_effective_settings_from_conn
 from worker.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -61,12 +62,19 @@ async def _refresh_with_connection(
     conn: psycopg.AsyncConnection[dict[str, Any]],
     *,
     settings: Settings,
-    client: MetaInstagramClient,
+    meta_client: MetaInstagramClient | None,
     encryption_key: str,
 ) -> dict[str, int]:
+    effective_settings, _ = await resolve_effective_settings_from_conn(conn, settings)
+    client = meta_client or MetaInstagramClient(
+        app_id=effective_settings.meta_app_id,
+        app_secret=effective_settings.meta_app_secret.get_secret_value(),
+        redirect_uri=effective_settings.meta_redirect_uri,
+        api_version=effective_settings.meta_api_version,
+    )
     accounts = await get_accounts_needing_token_refresh(
         conn,
-        threshold_days=settings.token_refresh_threshold_days,
+        threshold_days=effective_settings.token_refresh_threshold_days,
     )
     checked = len(accounts)
     refreshed = 0
@@ -98,18 +106,11 @@ async def refresh_expiring_tokens_async(
     if not encryption_key:
         raise TokenEncryptionError("Token encryption key is not configured")
 
-    client = meta_client or MetaInstagramClient(
-        app_id=settings.meta_app_id,
-        app_secret=settings.meta_app_secret.get_secret_value(),
-        redirect_uri=settings.meta_redirect_uri,
-        api_version=settings.meta_api_version,
-    )
-
     if conn is not None:
         return await _refresh_with_connection(
             conn,
             settings=settings,
-            client=client,
+            meta_client=meta_client,
             encryption_key=encryption_key,
         )
 
@@ -121,7 +122,7 @@ async def refresh_expiring_tokens_async(
         return await _refresh_with_connection(
             managed_conn,
             settings=settings,
-            client=client,
+            meta_client=meta_client,
             encryption_key=encryption_key,
         )
 

@@ -29,6 +29,7 @@ services:
 
   minio:
     image: minio/minio:latest
+    profiles: ["minio"]
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -48,6 +49,7 @@ services:
 
   minio-init:
     image: minio/mc:latest
+    profiles: ["minio"]
     restart: "no"
     depends_on:
       minio:
@@ -72,7 +74,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
       LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
       MEDIA_CLEANUP_POLICY: ${MEDIA_CLEANUP_POLICY:-none}
@@ -107,7 +109,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
       LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
       MEDIA_CLEANUP_POLICY: ${MEDIA_CLEANUP_POLICY:-none}
@@ -118,12 +120,6 @@ services:
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-minioadmin123}
     volumes:
       - ./media:/app/media
-    healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 15s
     depends_on:
       postgres:
         condition: service_healthy
@@ -140,7 +136,7 @@ services:
     environment:
       DATABASE_URL: ${DATABASE_URL:-postgresql://${POSTGRES_USER:-postqueue}:${POSTGRES_PASSWORD:-postqueue}@postgres:5432/${POSTGRES_DB:-postqueue}}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
-      STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}
+      STORAGE_BACKEND: ${STORAGE_BACKEND:-local}
       LOCAL_MEDIA_DIR: ${LOCAL_MEDIA_DIR:-/app/media}
       LOCAL_MEDIA_PUBLIC_BASE_URL: ${LOCAL_MEDIA_PUBLIC_BASE_URL:-http://localhost:8000/media/files}
       MEDIA_CLEANUP_POLICY: ${MEDIA_CLEANUP_POLICY:-none}

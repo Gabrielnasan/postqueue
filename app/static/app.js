@@ -70,6 +70,35 @@
     posts: [],
     localMedia: [],
     systemStatus: null,
+    integrationConfig: null,
+    integrationForm: {
+      storageProvider: "local",
+      localMediaDir: "./media",
+      localMediaPublicBaseUrl: "http://localhost:8000/media/files",
+      mediaCleanupPolicy: "none",
+      r2AccountId: "",
+      s3EndpointUrl: "",
+      s3PublicBaseUrl: "",
+      s3Bucket: "",
+      s3Region: "us-east-1",
+      s3AccessKeyId: "",
+      s3SecretAccessKey: "",
+      metaAppId: "",
+      metaAppSecret: "",
+      metaRedirectUri: `${window.location.origin}/auth/instagram/callback`,
+      metaApiVersion: "v22.0",
+      hasS3Secret: false,
+      hasMetaSecret: false,
+      metaConfigured: false,
+      defaultMediaRoot: "./media",
+      storageTestResult: null,
+      metaTestResult: null,
+      savingStorage: false,
+      savingMeta: false,
+      testingStorage: false,
+      testingMeta: false,
+      importingFolder: false,
+    },
     drafts: [],
     selectedAccountId: "",
     calendarMonth: new Date(new Date().getFullYear(), new Date().getMonth(), 1),
@@ -458,6 +487,35 @@
     return data;
   }
 
+  function syncIntegrationForm(cfg) {
+    if (!cfg) return;
+    const f = state.integrationForm;
+    const endpoint = cfg.s3_endpoint_url || "";
+    const r2Match = endpoint.match(/^https?:\/\/([a-z0-9-]+)\.r2\.cloudflarestorage\.com/i);
+    f.storageProvider =
+      cfg.storage_provider ||
+      (cfg.storage_backend === "local" ? "local" : r2Match ? "r2" : "s3");
+    f.localMediaDir = cfg.local_media_dir || "./media";
+    f.localMediaPublicBaseUrl =
+      cfg.local_media_public_base_url || `${window.location.origin}/media/files`;
+    f.mediaCleanupPolicy = cfg.media_cleanup_policy || "none";
+    f.r2AccountId = r2Match ? r2Match[1] : f.r2AccountId;
+    f.s3EndpointUrl = endpoint;
+    f.s3PublicBaseUrl = cfg.s3_public_base_url || "";
+    f.s3Bucket = cfg.s3_bucket || "";
+    f.s3Region = cfg.s3_region || "us-east-1";
+    f.s3AccessKeyId = cfg.s3_access_key_id || "";
+    f.s3SecretAccessKey = "";
+    f.metaAppId = cfg.meta_app_id || "";
+    f.metaAppSecret = "";
+    f.metaRedirectUri = cfg.meta_redirect_uri || `${window.location.origin}/auth/instagram/callback`;
+    f.metaApiVersion = cfg.meta_api_version || "v22.0";
+    f.hasS3Secret = Boolean(cfg.has_s3_secret_access_key);
+    f.hasMetaSecret = Boolean(cfg.has_meta_app_secret);
+    f.metaConfigured = Boolean(cfg.meta_configured);
+    f.defaultMediaRoot = cfg.default_media_root || "./media";
+  }
+
   async function loadAllData() {
     loadDrafts();
     if (state.demoMode) {
@@ -475,8 +533,13 @@
       return;
     }
 
-    const statusResp = await apiJson("/system/status").catch(() => null);
+    const [statusResp, configResp] = await Promise.all([
+      apiJson("/system/status").catch(() => null),
+      apiJson("/integrations/config").catch(() => null),
+    ]);
     state.systemStatus = statusResp;
+    state.integrationConfig = configResp;
+    syncIntegrationForm(configResp);
 
     const dbSvc = statusResp?.services?.find((s) => s.id === "database");
     const dbUp = dbSvc ? dbSvc.status === "operational" : true;
@@ -493,7 +556,8 @@
       state.posts = [];
     }
 
-    if (statusResp?.storage_backend === "local") {
+    const activeBackend = configResp?.storage_backend || statusResp?.storage_backend;
+    if (activeBackend === "local") {
       state.localMedia = await apiJson("/media/local").catch(() => []);
     } else {
       state.localMedia = [];
@@ -1694,7 +1758,10 @@
 
       <div class="section-head">
         <h2 class="section-title">Adicionar uma conta</h2>
-        <a class="btn btn-primary" href="/auth/instagram/login">+ Conectar com a Meta</a>
+        <div class="toolbar-group">
+          <button type="button" class="btn btn-secondary" id="accounts-go-settings">Configurar credenciais Meta</button>
+          <a class="btn btn-primary" href="/auth/instagram/login">+ Conectar com a Meta</a>
+        </div>
       </div>
 
       <div class="onboarding-grid">
@@ -1725,6 +1792,8 @@
         navigate("queue");
       };
     });
+    const goSettingsBtn = document.getElementById("accounts-go-settings");
+    if (goSettingsBtn) goSettingsBtn.onclick = () => navigate("settings");
   }
 
   function renderHealth(root) {
@@ -1889,14 +1958,68 @@
     });
   }
 
+  async function uploadMultipleMediaFiles(fileList) {
+    const allowed = Array.from(fileList || []).filter((file) =>
+      /\.(mp4|mov)$/i.test(file.name),
+    );
+    if (!allowed.length) {
+      showToast("Nenhum vídeo MP4 ou MOV encontrado na pasta selecionada.", true);
+      return;
+    }
+
+    state.integrationForm.importingFolder = true;
+    render();
+    let uploaded = 0;
+    let failed = 0;
+
+    for (const file of allowed) {
+      const form = new FormData();
+      form.append("file", file);
+      try {
+        const resp = await fetch("/media/upload", { method: "POST", body: form });
+        if (!resp.ok) {
+          failed += 1;
+        } else {
+          uploaded += 1;
+        }
+      } catch {
+        failed += 1;
+      }
+    }
+
+    state.integrationForm.importingFolder = false;
+    if (uploaded > 0) {
+      showToast(`${uploaded} vídeo(s) importado(s)${failed ? ` (${failed} falhou)` : ""}.`);
+    } else {
+      showToast("Falha ao importar vídeos da pasta selecionada.", true);
+    }
+    await loadAllData();
+  }
+
   function renderLibrary(root) {
-    const backend = state.systemStatus?.storage_backend || "s3";
+    const cfg = state.integrationConfig;
+    const provider =
+      cfg?.storage_provider ||
+      (state.systemStatus?.storage_backend === "local" ? "local" : "s3");
+    const backend = cfg?.storage_backend || state.systemStatus?.storage_backend || "s3";
+    const providerLabels = {
+      local: "Pasta local",
+      r2: "Cloudflare R2",
+      s3: "Amazon S3",
+      minio: "MinIO / S3",
+    };
+
     root.innerHTML = `
       <div class="toolbar-row">
         <div class="toolbar-group">
-          <span class="mono-caption">MODO DE ARMAZENAMENTO: ${escapeHtml(backend.toUpperCase())}</span>
+          <span class="pill pill-active"><span class="pill-dot"></span>${escapeHtml(providerLabels[provider] || backend)}</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="lib-switch-mode">Trocar modo de conexão →</button>
         </div>
         <div class="toolbar-group">
+          <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+            <input type="file" id="lib-folder-import" class="hidden" webkitdirectory directory multiple />
+            ${state.integrationForm.importingFolder ? "Importando pasta..." : "Importar pasta do PC"}
+          </label>
           <label class="btn btn-primary btn-sm" style="cursor:pointer;">
             <input type="file" id="lib-upload-input" class="hidden" accept=".mp4,.mov,video/mp4,video/quicktime" />
             + Enviar MP4 / MOV
@@ -1908,8 +2031,8 @@
       ${
         backend !== "local"
           ? `<div class="empty-state">
-              <h3>Armazenamento S3 / R2 ativo</h3>
-              <p>Neste modo, envie um arquivo MP4/MOV acima para receber a URL pública automaticamente e agendar no editor.</p>
+              <h3>Armazenamento ${escapeHtml(providerLabels[provider] || "S3")} ativo</h3>
+              <p>Envie um arquivo ou importe uma pasta do seu computador acima para gerar URLs públicas automaticamente e agendar no editor.</p>
             </div>`
           : state.localMedia.length
             ? `<div class="card-grid-2">
@@ -1929,12 +2052,16 @@
                   .join("")}
               </div>`
             : `<div class="empty-state">
-                <h3>Pasta local vazia</h3>
-                <p>Coloque vídeos MP4/MOV na pasta configurada em LOCAL_MEDIA_DIR ou faça upload acima.</p>
+                <h3>Pasta local vazia (${escapeHtml(cfg?.local_media_dir || "./media")})</h3>
+                <p>Coloque vídeos MP4/MOV na pasta configurada, importe uma pasta do seu computador acima ou selecione outra pasta em Configurações.</p>
               </div>`
       }
     `;
 
+    document.getElementById("lib-switch-mode").onclick = () => navigate("settings");
+    document.getElementById("lib-folder-import").onchange = async (e) => {
+      if (e.target.files?.length) await uploadMultipleMediaFiles(e.target.files);
+    };
     document.getElementById("lib-upload-input").onchange = async (e) => {
       const file = e.target.files && e.target.files[0];
       if (!file) return;
@@ -1955,30 +2082,499 @@
     });
   }
 
+  async function openFolderPickerModal() {
+    const modal = document.getElementById("modal-root");
+    modal.className = "modal-backdrop";
+    modal.innerHTML = `
+      <div class="modal-card">
+        <div class="modal-head">
+          <div>
+            <div class="mono-caption" style="margin-bottom:4px;">PASTA LOCAL</div>
+            <h2 class="section-title">Selecionar pasta de vídeos</h2>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="modal-close-btn">Fechar</button>
+        </div>
+        <div id="folder-picker-body">
+          <p class="field-hint">Carregando pastas disponíveis...</p>
+        </div>
+      </div>
+    `;
+    document.getElementById("modal-close-btn").onclick = closeModal;
+    modal.onclick = (e) => { if (e.target === modal) closeModal(); };
+
+    const drawFolders = async () => {
+      const body = document.getElementById("folder-picker-body");
+      try {
+        const data = await apiJson("/integrations/local/folders");
+        const currentDir = state.integrationForm.localMediaDir;
+        body.innerHTML = `
+          <p class="field-hint" style="margin-bottom:12px;">
+            Raiz montada no container: <code>${escapeHtml(data.root_dir)}</code>
+          </p>
+          <div class="folder-list">
+            ${
+              data.folders.length
+                ? data.folders
+                    .map(
+                      (folder) => `
+                        <button type="button" class="folder-row${folder.full_path === currentDir || (folder.relative_path === "" && currentDir === state.integrationForm.defaultMediaRoot) ? " selected" : ""}" data-select-folder="${escapeHtml(folder.full_path)}">
+                          <span>
+                            <strong style="display:block;font-size:13.5px;">${escapeHtml(folder.name)}</strong>
+                            <span style="font-size:11.5px;color:var(--muted);">${escapeHtml(folder.full_path)}</span>
+                          </span>
+                          <span class="mono-caption">${folder.video_count} vídeo(s)</span>
+                        </button>
+                      `,
+                    )
+                    .join("")
+                : `<p class="field-hint">Nenhuma subpasta encontrada nesta raiz.</p>`
+            }
+          </div>
+          <div class="input-with-btn">
+            <input id="new-subfolder-input" class="text-input" type="text" placeholder="Nova subpasta (ex.: cortes-semana)" />
+            <button type="button" class="btn btn-primary btn-sm" id="create-subfolder-btn">+ Criar pasta</button>
+          </div>
+        `;
+
+        body.querySelectorAll("[data-select-folder]").forEach((btn) => {
+          btn.onclick = () => {
+            state.integrationForm.localMediaDir = btn.getAttribute("data-select-folder");
+            state.integrationForm.storageTestResult = null;
+            closeModal();
+            render();
+            showToast("Pasta selecionada. Clique em 'Salvar conexão' para aplicar.");
+          };
+        });
+
+        document.getElementById("create-subfolder-btn").onclick = async () => {
+          const nameInput = document.getElementById("new-subfolder-input");
+          const rel = nameInput.value.trim();
+          if (!rel) return;
+          try {
+            const created = await apiJson("/integrations/local/folders", {
+              method: "POST",
+              body: JSON.stringify({ relative_path: rel }),
+            });
+            state.integrationForm.localMediaDir = created.full_path;
+            showToast(`Pasta '${created.name}' criada e selecionada.`);
+            await drawFolders();
+            render();
+          } catch (err) {
+            showToast(`Erro ao criar pasta: ${err.message}`, true);
+          }
+        };
+      } catch (err) {
+        body.innerHTML = `<p style="color:var(--error);font-size:13px;">Erro ao listar pastas: ${escapeHtml(err.message)}</p>`;
+      }
+    };
+
+    await drawFolders();
+  }
+
+  function buildStoragePayload() {
+    const f = state.integrationForm;
+    const provider = f.storageProvider;
+    const backend = provider === "local" ? "local" : "s3";
+    const payload = {
+      storage_backend: backend,
+      storage_provider: provider,
+      media_cleanup_policy: f.mediaCleanupPolicy,
+    };
+    if (backend === "local") {
+      payload.local_media_dir = f.localMediaDir.trim();
+      payload.local_media_public_base_url = f.localMediaPublicBaseUrl.trim();
+    } else {
+      payload.s3_endpoint_url = f.s3EndpointUrl.trim();
+      payload.s3_public_base_url = f.s3PublicBaseUrl.trim();
+      payload.s3_bucket = f.s3Bucket.trim();
+      payload.s3_region = f.s3Region.trim() || "us-east-1";
+      payload.s3_access_key_id = f.s3AccessKeyId.trim();
+      if (f.s3SecretAccessKey.trim()) {
+        payload.s3_secret_access_key = f.s3SecretAccessKey.trim();
+      }
+    }
+    return payload;
+  }
+
+  function buildMetaPayload() {
+    const f = state.integrationForm;
+    const payload = {
+      meta_app_id: f.metaAppId.trim(),
+      meta_redirect_uri: f.metaRedirectUri.trim(),
+      meta_api_version: f.metaApiVersion.trim() || "v22.0",
+    };
+    if (f.metaAppSecret.trim()) {
+      payload.meta_app_secret = f.metaAppSecret.trim();
+    }
+    return payload;
+  }
+
   function renderSettings(root) {
-    const s = state.systemStatus || buildDemoData().systemStatus;
+    const f = state.integrationForm;
+    const isLocal = f.storageProvider === "local";
+    const isR2 = f.storageProvider === "r2";
+    const s = state.systemStatus;
+
     root.innerHTML = `
-      <div class="card-grid-2">
+      <div class="settings-stack">
         <article class="panel-card">
-          <h2 class="section-title" style="margin-bottom:12px;">Ambiente e Armazenamento</h2>
-          <div class="profile-meta-list" style="margin-bottom:0;">
-            <div class="profile-meta-row"><span class="profile-meta-label">Ambiente</span><strong>${escapeHtml(s.app_env)}</strong></div>
-            <div class="profile-meta-row"><span class="profile-meta-label">Backend de mídia</span><strong>${escapeHtml(s.storage_backend)}</strong></div>
-            <div class="profile-meta-row"><span class="profile-meta-label">Limpeza pós-publicação</span><strong>${escapeHtml(s.media_cleanup_policy)}</strong></div>
-            <div class="profile-meta-row"><span class="profile-meta-label">Limite de upload</span><strong>${s.max_upload_mb} MB</strong></div>
+          <div class="section-head">
+            <div>
+              <div class="mono-caption" style="margin-bottom:4px;">01  /  MODO DE CONEXÃO DE MÍDIA</div>
+              <h2 class="section-title">Armazenamento e entrega dos Reels</h2>
+            </div>
+            <span class="pill ${isLocal ? "pill-scheduled" : "pill-active"}">
+              <span class="pill-dot"></span>${isLocal ? "Pasta local" : isR2 ? "Cloudflare R2" : "S3 / MinIO"}
+            </span>
           </div>
+
+          <div class="format-tabs" style="margin-bottom:18px;">
+            <button type="button" class="format-tab${isLocal ? " active" : ""}" data-storage-mode="local">Pasta local</button>
+            <button type="button" class="format-tab${isR2 ? " active" : ""}" data-storage-mode="r2">Cloudflare R2</button>
+            <button type="button" class="format-tab${f.storageProvider === "s3" || f.storageProvider === "minio" ? " active" : ""}" data-storage-mode="s3">S3 / MinIO</button>
+          </div>
+
+          ${
+            isLocal
+              ? `
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-local-dir">Pasta monitorada (container)</label>
+                    <div class="input-with-btn">
+                      <input id="cfg-local-dir" class="text-input" type="text" value="${escapeHtml(f.localMediaDir)}" placeholder="/app/media" />
+                      <button type="button" class="btn btn-secondary btn-sm" id="cfg-browse-folder-btn">Selecionar pasta</button>
+                    </div>
+                    <p class="field-hint">No Docker Compose, a pasta <code>./media</code> do projeto já está montada em <code>/app/media</code>.</p>
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-local-url">URL pública base dos arquivos</label>
+                    <input id="cfg-local-url" class="text-input" type="url" value="${escapeHtml(f.localMediaPublicBaseUrl)}" placeholder="https://seu-tunel.trycloudflare.com/media/files" />
+                    <p class="field-hint">Para a Meta baixar vídeos em produção, rode com <code>.\\scripts\\start.ps1 -Tunnel</code> e informe a URL HTTPS gerada.</p>
+                  </div>
+                </div>
+
+                <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;background:var(--stone);border-radius:10px;">
+                  <div>
+                    <strong style="font-size:13px;display:block;">Importar vídeos de uma pasta do computador</strong>
+                    <span class="field-hint">Escolha qualquer pasta do Windows para enviar os MP4/MOV diretamente para a pasta do Postqueue.</span>
+                  </div>
+                  <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                    <input type="file" id="cfg-pc-folder-import" class="hidden" webkitdirectory directory multiple />
+                    ${f.importingFolder ? "Enviando vídeos..." : "Selecionar pasta do PC"}
+                  </label>
+                </div>
+              `
+              : `
+                <div class="form-grid-2">
+                  ${
+                    isR2
+                      ? `
+                        <div class="field-group">
+                          <label class="field-label" for="cfg-r2-account">Cloudflare Account ID</label>
+                          <input id="cfg-r2-account" class="text-input" type="text" value="${escapeHtml(f.r2AccountId)}" placeholder="ex.: 4a1b2c3d4e5f67890abcdef" />
+                          <p class="field-hint">Preenche automaticamente o endpoint S3 da Cloudflare R2 e região <code>auto</code>.</p>
+                        </div>
+                      `
+                      : `
+                        <div class="field-group">
+                          <label class="field-label" for="cfg-s3-region">Região S3</label>
+                          <input id="cfg-s3-region" class="text-input" type="text" value="${escapeHtml(f.s3Region)}" placeholder="us-east-1" />
+                        </div>
+                      `
+                  }
+
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-s3-endpoint">${isR2 ? "Endpoint R2" : "Endpoint URL (S3 / MinIO)"}</label>
+                    <input id="cfg-s3-endpoint" class="text-input" type="url" value="${escapeHtml(f.s3EndpointUrl)}" placeholder="${isR2 ? "https://<account-id>.r2.cloudflarestorage.com" : "http://minio:9000"}" />
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-s3-public">URL pública do bucket (HTTPS)</label>
+                    <input id="cfg-s3-public" class="text-input" type="url" value="${escapeHtml(f.s3PublicBaseUrl)}" placeholder="${isR2 ? "https://pub-xxxx.r2.dev" : "https://cdn.seudominio.com/postqueue-media"}" />
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-s3-bucket">Nome do Bucket</label>
+                    <input id="cfg-s3-bucket" class="text-input" type="text" value="${escapeHtml(f.s3Bucket)}" placeholder="postqueue-media" />
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-s3-key">Access Key ID (Token R2 / S3)</label>
+                    <input id="cfg-s3-key" class="text-input" type="text" value="${escapeHtml(f.s3AccessKeyId)}" placeholder="Access Key ID" autocomplete="off" />
+                  </div>
+
+                  <div class="field-group">
+                    <label class="field-label" for="cfg-s3-secret">
+                      <span>Secret Access Key / Token</span>
+                      ${f.hasS3Secret ? `<span class="pill pill-active" style="padding:2px 8px;font-size:11px;"><span class="pill-dot"></span>Token salvo</span>` : ""}
+                    </label>
+                    <input id="cfg-s3-secret" class="text-input" type="password" value="${escapeHtml(f.s3SecretAccessKey)}" placeholder="${f.hasS3Secret ? "•••••••• (salvo — deixe vazio para manter)" : "Cole sua Secret Access Key"}" autocomplete="new-password" />
+                  </div>
+                </div>
+              `
+          }
+
+          <div class="toolbar-row" style="margin-top:18px;margin-bottom:0;">
+            <div class="toolbar-group">
+              <span class="mono-caption">LIMPEZA PÓS-PUBLICAÇÃO:</span>
+              <div class="segmented">
+                ${[
+                  ["none", "Manter"],
+                  ["archive", "Arquivar"],
+                  ["delete", "Excluir"],
+                ]
+                  .map(
+                    ([val, label]) =>
+                      `<button type="button" class="segmented-btn${f.mediaCleanupPolicy === val ? " active" : ""}" data-cleanup-mode="${val}">${label}</button>`,
+                  )
+                  .join("")}
+              </div>
+            </div>
+
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-secondary" id="cfg-test-storage-btn"${f.testingStorage ? " disabled" : ""}>
+                ${f.testingStorage ? "Testando..." : "Testar conexão"}
+              </button>
+              <button type="button" class="btn btn-primary" id="cfg-save-storage-btn"${f.savingStorage ? " disabled" : ""}>
+                ${f.savingStorage ? "Salvando..." : "Salvar conexão"}
+              </button>
+            </div>
+          </div>
+
+          ${
+            f.storageTestResult
+              ? `<div class="test-result-box ${f.storageTestResult.ok ? "ok" : "err"}">${escapeHtml(f.storageTestResult.message)}</div>`
+              : ""
+          }
         </article>
+
         <article class="panel-card">
-          <h2 class="section-title" style="margin-bottom:12px;">API Oficial da Meta</h2>
-          <div class="profile-meta-list" style="margin-bottom:14px;">
-            <div class="profile-meta-row"><span class="profile-meta-label">Versão da Graph API</span><strong>${escapeHtml(s.meta_api_version)}</strong></div>
-            <div class="profile-meta-row"><span class="profile-meta-label">Fluxo de login</span><strong>Instagram Login</strong></div>
-            <div class="profile-meta-row"><span class="profile-meta-label">Contas permitidas</span><strong>Business / Creator</strong></div>
+          <div class="section-head">
+            <div>
+              <div class="mono-caption" style="margin-bottom:4px;">02  /  API OFICIAL DA META</div>
+              <h2 class="section-title">Instagram Login (Business / Creator)</h2>
+            </div>
+            <span class="pill ${f.metaConfigured ? "pill-active" : "pill-degraded"}">
+              <span class="pill-dot"></span>${f.metaConfigured ? "Credenciais salvas" : "Credenciais pendentes"}
+            </span>
           </div>
-          <p style="margin:0;font-size:12.5px;color:var(--muted);">Alterações de credenciais e variáveis devem ser feitas no arquivo <code>.env</code> e aplicadas reiniciando os serviços Docker.</p>
+
+          <div class="form-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="cfg-meta-id">Meta App ID</label>
+              <input id="cfg-meta-id" class="text-input" type="text" value="${escapeHtml(f.metaAppId)}" placeholder="ID do aplicativo Instagram na Meta" autocomplete="off" />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="cfg-meta-secret">
+                <span>Meta App Secret</span>
+                ${f.hasMetaSecret ? `<span class="pill pill-active" style="padding:2px 8px;font-size:11px;"><span class="pill-dot"></span>Secret salvo</span>` : ""}
+              </label>
+              <input id="cfg-meta-secret" class="text-input" type="password" value="${escapeHtml(f.metaAppSecret)}" placeholder="${f.hasMetaSecret ? "•••••••• (criptografado no banco)" : "Cole o App Secret da Meta"}" autocomplete="new-password" />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="cfg-meta-redirect">Redirect URI (OAuth Callback)</label>
+              <div class="input-with-btn">
+                <input id="cfg-meta-redirect" class="text-input" type="url" value="${escapeHtml(f.metaRedirectUri)}" placeholder="https://seu-dominio/auth/instagram/callback" />
+                <button type="button" class="btn btn-secondary btn-sm" id="cfg-use-origin-btn">Usar URL atual</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="cfg-meta-version">Versão da Graph API</label>
+              <input id="cfg-meta-version" class="text-input" type="text" value="${escapeHtml(f.metaApiVersion)}" placeholder="v22.0" />
+            </div>
+          </div>
+
+          <div class="toolbar-row" style="margin-top:18px;margin-bottom:0;">
+            <span class="field-hint">Os segredos são criptografados com Fernet no PostgreSQL e nunca voltam em texto claro.</span>
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-secondary" id="cfg-test-meta-btn"${f.testingMeta ? " disabled" : ""}>
+                ${f.testingMeta ? "Validando..." : "Testar configuração"}
+              </button>
+              <button type="button" class="btn btn-secondary" id="cfg-save-meta-btn"${f.savingMeta ? " disabled" : ""}>
+                ${f.savingMeta ? "Salvando..." : "Salvar Meta"}
+              </button>
+              <a class="btn btn-primary" href="/auth/instagram/login">+ Conectar Instagram</a>
+            </div>
+          </div>
+
+          ${
+            f.metaTestResult
+              ? `<div class="test-result-box ${f.metaTestResult.ok ? "ok" : "err"}">${escapeHtml(f.metaTestResult.message)}</div>`
+              : ""
+          }
+        </article>
+
+        <article class="panel-card">
+          <div class="section-head" style="margin-bottom:8px;">
+            <h2 class="section-title">Resumo da instância</h2>
+            <span class="mono-caption">AMBIENTE ${escapeHtml((s?.app_env || "development").toUpperCase())}</span>
+          </div>
+          <div class="profile-meta-list" style="margin-bottom:0;">
+            <div class="profile-meta-row"><span class="profile-meta-label">Fluxo de autenticação</span><strong>Instagram Login (graph.instagram.com)</strong></div>
+            <div class="profile-meta-row"><span class="profile-meta-label">Limite de upload de vídeo</span><strong>${s?.max_upload_mb || 300} MB (MP4 / MOV)</strong></div>
+            <div class="profile-meta-row"><span class="profile-meta-label">Cota de publicação</span><strong>Consultada ao vivo via content_publishing_limit</strong></div>
+          </div>
         </article>
       </div>
     `;
+
+    root.querySelectorAll("[data-storage-mode]").forEach((btn) => {
+      btn.onclick = () => {
+        const nextMode = btn.getAttribute("data-storage-mode");
+        f.storageProvider = nextMode;
+        f.storageTestResult = null;
+        if (nextMode === "r2" && !f.s3Region) f.s3Region = "auto";
+        if (nextMode === "r2" && f.r2AccountId && !f.s3EndpointUrl.includes("r2.cloudflarestorage.com")) {
+          f.s3EndpointUrl = `https://${f.r2AccountId}.r2.cloudflarestorage.com`;
+          f.s3Region = "auto";
+        }
+        render();
+      };
+    });
+
+    root.querySelectorAll("[data-cleanup-mode]").forEach((btn) => {
+      btn.onclick = () => {
+        f.mediaCleanupPolicy = btn.getAttribute("data-cleanup-mode");
+        render();
+      };
+    });
+
+    const localDirEl = document.getElementById("cfg-local-dir");
+    if (localDirEl) localDirEl.oninput = (e) => { f.localMediaDir = e.target.value; };
+    const localUrlEl = document.getElementById("cfg-local-url");
+    if (localUrlEl) localUrlEl.oninput = (e) => { f.localMediaPublicBaseUrl = e.target.value; };
+    const browseBtn = document.getElementById("cfg-browse-folder-btn");
+    if (browseBtn) browseBtn.onclick = openFolderPickerModal;
+    const pcImportEl = document.getElementById("cfg-pc-folder-import");
+    if (pcImportEl) {
+      pcImportEl.onchange = async (e) => {
+        if (e.target.files?.length) await uploadMultipleMediaFiles(e.target.files);
+      };
+    }
+
+    const r2AccEl = document.getElementById("cfg-r2-account");
+    if (r2AccEl) {
+      r2AccEl.oninput = (e) => {
+        f.r2AccountId = e.target.value.trim();
+        if (f.r2AccountId) {
+          f.s3EndpointUrl = `https://${f.r2AccountId}.r2.cloudflarestorage.com`;
+          f.s3Region = "auto";
+          const epEl = document.getElementById("cfg-s3-endpoint");
+          if (epEl) epEl.value = f.s3EndpointUrl;
+        }
+      };
+    }
+    const s3RegEl = document.getElementById("cfg-s3-region");
+    if (s3RegEl) s3RegEl.oninput = (e) => { f.s3Region = e.target.value; };
+    const s3EpEl = document.getElementById("cfg-s3-endpoint");
+    if (s3EpEl) s3EpEl.oninput = (e) => { f.s3EndpointUrl = e.target.value; };
+    const s3PubEl = document.getElementById("cfg-s3-public");
+    if (s3PubEl) s3PubEl.oninput = (e) => { f.s3PublicBaseUrl = e.target.value; };
+    const s3BucketEl = document.getElementById("cfg-s3-bucket");
+    if (s3BucketEl) s3BucketEl.oninput = (e) => { f.s3Bucket = e.target.value; };
+    const s3KeyEl = document.getElementById("cfg-s3-key");
+    if (s3KeyEl) s3KeyEl.oninput = (e) => { f.s3AccessKeyId = e.target.value; };
+    const s3SecEl = document.getElementById("cfg-s3-secret");
+    if (s3SecEl) s3SecEl.oninput = (e) => { f.s3SecretAccessKey = e.target.value; };
+
+    document.getElementById("cfg-meta-id").oninput = (e) => { f.metaAppId = e.target.value; };
+    document.getElementById("cfg-meta-secret").oninput = (e) => { f.metaAppSecret = e.target.value; };
+    document.getElementById("cfg-meta-redirect").oninput = (e) => { f.metaRedirectUri = e.target.value; };
+    document.getElementById("cfg-meta-version").oninput = (e) => { f.metaApiVersion = e.target.value; };
+    document.getElementById("cfg-use-origin-btn").onclick = () => {
+      f.metaRedirectUri = `${window.location.origin}/auth/instagram/callback`;
+      render();
+    };
+
+    document.getElementById("cfg-test-storage-btn").onclick = async () => {
+      if (state.demoMode) {
+        showToast("Saia do modo demonstração para testar a conexão real.");
+        return;
+      }
+      f.testingStorage = true;
+      render();
+      try {
+        f.storageTestResult = await apiJson("/integrations/storage/test", {
+          method: "POST",
+          body: JSON.stringify(buildStoragePayload()),
+        });
+      } catch (err) {
+        f.storageTestResult = { ok: false, message: err.message };
+      } finally {
+        f.testingStorage = false;
+        render();
+      }
+    };
+
+    document.getElementById("cfg-save-storage-btn").onclick = async () => {
+      if (state.demoMode) {
+        showToast("Saia do modo demonstração para salvar no PostgreSQL.");
+        return;
+      }
+      f.savingStorage = true;
+      render();
+      try {
+        const updated = await apiJson("/integrations/config", {
+          method: "PUT",
+          body: JSON.stringify(buildStoragePayload()),
+        });
+        syncIntegrationForm(updated);
+        showToast("Modo de conexão salvo com sucesso.");
+        await loadAllData();
+      } catch (err) {
+        showToast(`Erro ao salvar conexão: ${err.message}`, true);
+      } finally {
+        f.savingStorage = false;
+        render();
+      }
+    };
+
+    document.getElementById("cfg-test-meta-btn").onclick = async () => {
+      if (state.demoMode) {
+        showToast("Saia do modo demonstração para validar as credenciais Meta.");
+        return;
+      }
+      f.testingMeta = true;
+      render();
+      try {
+        f.metaTestResult = await apiJson("/integrations/meta/test", {
+          method: "POST",
+          body: JSON.stringify(buildMetaPayload()),
+        });
+      } catch (err) {
+        f.metaTestResult = { ok: false, message: err.message };
+      } finally {
+        f.testingMeta = false;
+        render();
+      }
+    };
+
+    document.getElementById("cfg-save-meta-btn").onclick = async () => {
+      if (state.demoMode) {
+        showToast("Saia do modo demonstração para salvar credenciais Meta.");
+        return;
+      }
+      f.savingMeta = true;
+      render();
+      try {
+        const updated = await apiJson("/integrations/config", {
+          method: "PUT",
+          body: JSON.stringify(buildMetaPayload()),
+        });
+        syncIntegrationForm(updated);
+        showToast("Credenciais da Meta criptografadas e salvas.");
+        await loadAllData();
+      } catch (err) {
+        showToast(`Erro ao salvar Meta: ${err.message}`, true);
+      } finally {
+        f.savingMeta = false;
+        render();
+      }
+    };
   }
 
   async function triggerPublishNow(postId) {
@@ -2264,6 +2860,18 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    const params = new URLSearchParams(window.location.search);
+    const connected = params.get("connected");
+    const oauthError = params.get("oauth_error");
+    if (connected || oauthError) {
+      if (connected) showToast(`Conta @${connected} conectada com sucesso!`);
+      if (oauthError) showToast(`Falha na autorização Meta: ${oauthError}`, true);
+      params.delete("connected");
+      params.delete("oauth_error");
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.search = params.toString();
+      window.history.replaceState({}, "", cleanUrl.toString());
+    }
     const initialHash = window.location.hash.replace(/^#/, "");
     if (initialHash) state.view = initialHash;
     bindGlobalEvents();

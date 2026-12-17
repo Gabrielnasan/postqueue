@@ -66,7 +66,7 @@ if (-not (Test-Path $EnvFile)) {
     $content = $content -replace "TOKEN_ENCRYPTION_KEY=change_me_generate_fernet_key", "TOKEN_ENCRYPTION_KEY=$fernetKey"
 
     if (-not $Dev) {
-        $content = $content -replace "(?m)^STORAGE_BACKEND=s3$", "STORAGE_BACKEND=local"
+        $content = $content -replace "(?m)^STORAGE_BACKEND=s3\r?$", "STORAGE_BACKEND=local"
     }
 
     [System.IO.File]::WriteAllText($EnvFile, $content, [System.Text.UTF8Encoding]::new($false))
