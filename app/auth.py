@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from app.config import Settings
 from app.db import get_db_conn
 from app.logging import redact_secrets
-from app.meta import MetaAPIError, MetaInstagramClient, UnsupportedAccountTypeError
+from app.meta import MetaAPIError, MetaAuthMode, MetaInstagramClient, UnsupportedAccountTypeError
 from app.security import (
     TokenDecryptionError,
     TokenEncryptionError,
@@ -41,16 +41,19 @@ class AccountResponse(BaseModel):
     ig_user_id: str
     username: str
     account_type: Literal["business", "creator"]
+    auth_mode: MetaAuthMode = "instagram_login"
+    client_business_id: str | None = None
     token_expires_at: datetime
     created_at: datetime
     updated_at: datetime
 
 
 class ConnectTokenRequest(BaseModel):
-    """Payload to connect an Instagram account using an official Meta access token."""
+    """Payload to connect Instagram accounts using an official Meta access token."""
 
     access_token: str
-    expires_in_days: int = Field(default=60, ge=1, le=90)
+    auth_mode: Literal["auto", "unified_login", "instagram_login"] = "auto"
+    expires_in_days: int = Field(default=60, ge=1, le=365)
 
 
 class AccountQuotaResponse(BaseModel):
@@ -72,35 +75,86 @@ async def upsert_account(
     account_type: str,
     access_token_enc: str,
     token_expires_at: datetime,
+    auth_mode: MetaAuthMode = "instagram_login",
+    client_business_id: str | None = None,
 ) -> dict[str, Any]:
     """Insert or update a connected Instagram account and return safe metadata."""
-    cursor = await conn.execute(
-        """
-        INSERT INTO accounts (
-            ig_user_id,
-            username,
-            account_type,
-            access_token_enc,
-            token_expires_at
+    if auth_mode == "instagram_login" and client_business_id is None:
+        cursor = await conn.execute(
+            """
+            INSERT INTO accounts (
+                ig_user_id,
+                username,
+                account_type,
+                access_token_enc,
+                token_expires_at
+            )
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (ig_user_id) DO UPDATE SET
+                username = EXCLUDED.username,
+                account_type = EXCLUDED.account_type,
+                access_token_enc = EXCLUDED.access_token_enc,
+                token_expires_at = EXCLUDED.token_expires_at,
+                auth_mode = 'instagram_login',
+                updated_at = NOW()
+            RETURNING
+                id,
+                ig_user_id,
+                username,
+                account_type,
+                auth_mode,
+                client_business_id,
+                token_expires_at,
+                created_at,
+                updated_at
+            """,
+            (ig_user_id, username, account_type, access_token_enc, token_expires_at),
         )
-        VALUES (%s, %s, %s, %s, %s)
-        ON CONFLICT (ig_user_id) DO UPDATE SET
-            username = EXCLUDED.username,
-            account_type = EXCLUDED.account_type,
-            access_token_enc = EXCLUDED.access_token_enc,
-            token_expires_at = EXCLUDED.token_expires_at,
-            updated_at = NOW()
-        RETURNING
-            id,
-            ig_user_id,
-            username,
-            account_type,
-            token_expires_at,
-            created_at,
-            updated_at
-        """,
-        (ig_user_id, username, account_type, access_token_enc, token_expires_at),
-    )
+    else:
+        cursor = await conn.execute(
+            """
+            INSERT INTO accounts (
+                ig_user_id,
+                username,
+                account_type,
+                access_token_enc,
+                token_expires_at,
+                auth_mode,
+                client_business_id
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (ig_user_id) DO UPDATE SET
+                username = EXCLUDED.username,
+                account_type = EXCLUDED.account_type,
+                access_token_enc = EXCLUDED.access_token_enc,
+                token_expires_at = EXCLUDED.token_expires_at,
+                auth_mode = EXCLUDED.auth_mode,
+                client_business_id = COALESCE(
+                    EXCLUDED.client_business_id,
+                    accounts.client_business_id
+                ),
+                updated_at = NOW()
+            RETURNING
+                id,
+                ig_user_id,
+                username,
+                account_type,
+                auth_mode,
+                client_business_id,
+                token_expires_at,
+                created_at,
+                updated_at
+            """,
+            (
+                ig_user_id,
+                username,
+                account_type,
+                access_token_enc,
+                token_expires_at,
+                auth_mode,
+                client_business_id,
+            ),
+        )
     row = await cursor.fetchone()
     if row is None:
         raise RuntimeError("Failed to persist Instagram account")
@@ -116,6 +170,8 @@ async def list_accounts(conn: psycopg.AsyncConnection[dict[str, Any]]) -> list[d
             ig_user_id,
             username,
             account_type,
+            auth_mode,
+            client_business_id,
             token_expires_at,
             created_at,
             updated_at
@@ -139,6 +195,8 @@ async def get_accounts_needing_token_refresh(
             id,
             ig_user_id,
             account_type,
+            auth_mode,
+            client_business_id,
             access_token_enc,
             token_expires_at
         FROM accounts
@@ -185,6 +243,8 @@ async def get_account_for_verification(
             ig_user_id,
             username,
             account_type,
+            auth_mode,
+            client_business_id,
             access_token_enc,
             token_expires_at
         FROM accounts
@@ -212,13 +272,19 @@ async def get_app_settings(request: Request) -> Settings:
     return await get_effective_settings(request)
 
 
-def build_token_verify_client(settings: Settings) -> MetaInstagramClient:
-    """Build a MetaInstagramClient configured with the active Graph API version."""
+def build_token_verify_client(
+    settings: Settings,
+    *,
+    auth_mode: MetaAuthMode = "instagram_login",
+) -> MetaInstagramClient:
+    """Build a MetaInstagramClient configured with the active Graph API version and auth mode."""
     return MetaInstagramClient(
         app_id=settings.meta_app_id.strip(),
         app_secret=settings.meta_app_secret.get_secret_value().strip(),
         redirect_uri=settings.meta_redirect_uri,
         api_version=settings.meta_api_version,
+        auth_mode=auth_mode,
+        config_id=settings.meta_config_id.strip(),
     )
 
 
@@ -229,9 +295,19 @@ def get_meta_client(
     """Build a configured MetaInstagramClient or redirect/503 if credentials are missing."""
     app_id = settings.meta_app_id.strip()
     app_secret = settings.meta_app_secret.get_secret_value().strip()
-    if not is_configured_value(app_id) or not is_configured_value(app_secret):
+    auth_mode: MetaAuthMode = settings.meta_auth_mode
+    config_id = settings.meta_config_id.strip()
+
+    missing_core = not is_configured_value(app_id) or not is_configured_value(app_secret)
+    missing_config_id = auth_mode == "unified_login" and not is_configured_value(config_id)
+    if missing_core or missing_config_id:
         if _wants_html(request):
-            msg = quote("Configure o Instagram App ID e App Secret antes de usar o OAuth")
+            err_text = (
+                "Configure o Meta App ID, App Secret e Config ID antes de usar o Login Unificado"
+                if missing_config_id
+                else "Configure o App ID e App Secret da Meta antes de usar o OAuth"
+            )
+            msg = quote(err_text)
             raise HTTPException(
                 status_code=status.HTTP_302_FOUND,
                 detail="Instagram OAuth is not configured",
@@ -246,6 +322,8 @@ def get_meta_client(
         app_secret=app_secret,
         redirect_uri=settings.meta_redirect_uri,
         api_version=settings.meta_api_version,
+        auth_mode=auth_mode,
+        config_id=config_id,
     )
 
 
@@ -361,9 +439,17 @@ async def instagram_callback(
         )
 
     try:
-        short_token = await meta_client.exchange_code_for_short_lived_token(code)
-        long_token = await meta_client.exchange_for_long_lived_token(short_token.access_token)
-        profile = await meta_client.get_user_profile(long_token.access_token)
+        if meta_client.auth_mode == "unified_login":
+            long_token = await meta_client.exchange_code_for_unified_token(code)
+            profiles, client_business_id = await meta_client.get_unified_assigned_accounts(
+                long_token.access_token
+            )
+        else:
+            short_token = await meta_client.exchange_code_for_short_lived_token(code)
+            long_token = await meta_client.exchange_for_long_lived_token(short_token.access_token)
+            single_profile = await meta_client.get_user_profile(long_token.access_token)
+            profiles = [single_profile]
+            client_business_id = None
     except UnsupportedAccountTypeError as exc:
         return _callback_error_response(request, status.HTTP_400_BAD_REQUEST, str(exc))
     except MetaAPIError as exc:
@@ -389,29 +475,36 @@ async def instagram_callback(
 
     token_expires_at = datetime.now(UTC) + timedelta(seconds=long_token.expires_in)
 
+    saved_rows: list[dict[str, Any]] = []
     async with conn.transaction():
-        account_row = await upsert_account(
-            conn,
-            ig_user_id=profile.ig_user_id,
-            username=profile.username,
-            account_type=profile.account_type,
-            access_token_enc=encrypted_token,
-            token_expires_at=token_expires_at,
-        )
+        for profile in profiles:
+            row = await upsert_account(
+                conn,
+                ig_user_id=profile.ig_user_id,
+                username=profile.username,
+                account_type=profile.account_type,
+                access_token_enc=encrypted_token,
+                token_expires_at=token_expires_at,
+                auth_mode=meta_client.auth_mode,
+                client_business_id=client_business_id,
+            )
+            saved_rows.append(row)
 
+    primary_row = saved_rows[0]
     logger.info(
-        "Connected Instagram account id=%s account_type=%s",
-        account_row["id"],
-        account_row["account_type"],
+        "Connected %d Instagram account(s) auth_mode=%s primary_id=%s",
+        len(saved_rows),
+        meta_client.auth_mode,
+        primary_row["id"],
     )
 
     if _wants_html(request):
         response: JSONResponse | RedirectResponse = RedirectResponse(
-            url=f"/?connected={quote(profile.username)}#accounts",
+            url=f"/?connected={quote(primary_row['username'])}&count={len(saved_rows)}#accounts",
             status_code=status.HTTP_302_FOUND,
         )
     else:
-        payload = AccountResponse.model_validate(account_row).model_dump(mode="json")
+        payload = AccountResponse.model_validate(primary_row).model_dump(mode="json")
         response = JSONResponse(status_code=status.HTTP_200_OK, content=payload)
     response.delete_cookie(OAUTH_STATE_COOKIE_NAME, path=OAUTH_STATE_COOKIE_PATH)
     return response
@@ -424,10 +517,11 @@ async def instagram_callback(
 )
 async def connect_with_official_token(
     payload: ConnectTokenRequest,
+    response: Response,
     settings: Annotated[Settings, Depends(get_app_settings)],
     conn: Annotated[psycopg.AsyncConnection[dict[str, Any]], Depends(get_db_conn)],
 ) -> AccountResponse:
-    """Validate an official Meta long-lived Instagram Login token and save the account."""
+    """Validate an official Meta token (Unified Login or Instagram Login) and save accounts."""
     clean_token = payload.access_token.strip()
     if not clean_token:
         raise HTTPException(
@@ -436,10 +530,22 @@ async def connect_with_official_token(
         )
 
     encryption_key = _get_encryption_key(settings)
-    client = build_token_verify_client(settings)
+    if payload.auth_mode == "auto":
+        resolved_mode: MetaAuthMode = (
+            "unified_login" if clean_token.startswith("EAA") else "instagram_login"
+        )
+    else:
+        resolved_mode = payload.auth_mode
+
+    client = build_token_verify_client(settings, auth_mode=resolved_mode)
 
     try:
-        profile = await client.get_user_profile(clean_token)
+        if resolved_mode == "unified_login":
+            profiles, client_business_id = await client.get_unified_assigned_accounts(clean_token)
+        else:
+            single_profile = await client.get_user_profile(clean_token)
+            profiles = [single_profile]
+            client_business_id = None
     except UnsupportedAccountTypeError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -462,22 +568,30 @@ async def connect_with_official_token(
         ) from exc
 
     token_expires_at = datetime.now(UTC) + timedelta(days=payload.expires_in_days)
+    saved_rows: list[dict[str, Any]] = []
     async with conn.transaction():
-        account_row = await upsert_account(
-            conn,
-            ig_user_id=profile.ig_user_id,
-            username=profile.username,
-            account_type=profile.account_type,
-            access_token_enc=encrypted_token,
-            token_expires_at=token_expires_at,
-        )
+        for profile in profiles:
+            row = await upsert_account(
+                conn,
+                ig_user_id=profile.ig_user_id,
+                username=profile.username,
+                account_type=profile.account_type,
+                access_token_enc=encrypted_token,
+                token_expires_at=token_expires_at,
+                auth_mode=resolved_mode,
+                client_business_id=client_business_id,
+            )
+            saved_rows.append(row)
 
+    primary_row = saved_rows[0]
     logger.info(
-        "Connected Instagram account via token id=%s account_type=%s",
-        account_row["id"],
-        account_row["account_type"],
+        "Connected %d Instagram account(s) via token auth_mode=%s primary_id=%s",
+        len(saved_rows),
+        resolved_mode,
+        primary_row["id"],
     )
-    return AccountResponse.model_validate(account_row)
+    response.headers["X-Connected-Accounts-Count"] = str(len(saved_rows))
+    return AccountResponse.model_validate(primary_row)
 
 
 @router.get("/accounts", response_model=list[AccountResponse])
@@ -518,7 +632,11 @@ async def get_account_quota(
             detail="Failed to decrypt account access token",
         ) from exc
 
-    client = build_token_verify_client(settings)
+    raw_mode = account.get("auth_mode")
+    account_auth_mode: MetaAuthMode = (
+        "unified_login" if raw_mode == "unified_login" else "instagram_login"
+    )
+    client = build_token_verify_client(settings, auth_mode=account_auth_mode)
     try:
         limit = await client.get_content_publishing_limit(account["ig_user_id"], access_token)
     except MetaAPIError as exc:

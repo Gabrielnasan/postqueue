@@ -17,7 +17,7 @@ from app.config import Settings
 from app.db import get_db_conn
 from app.logging import redact_secrets
 from app.media import ALLOWED_EXTENSION_TO_MIME
-from app.meta import MetaInstagramClient
+from app.meta import MetaAuthMode, MetaInstagramClient
 from app.security import TokenEncryptionError
 from app.settings_store import (
     StorageProvider,
@@ -55,6 +55,8 @@ class IntegrationConfigResponse(BaseModel):
     has_s3_secret_access_key: bool
     meta_app_id: str
     has_meta_app_secret: bool
+    meta_config_id: str
+    meta_auth_mode: MetaAuthMode
     meta_redirect_uri: str
     meta_api_version: str
     meta_configured: bool
@@ -79,6 +81,8 @@ class UpdateIntegrationConfigRequest(BaseModel):
     s3_secret_access_key: str | None = None
     meta_app_id: str | None = None
     meta_app_secret: str | None = None
+    meta_config_id: str | None = None
+    meta_auth_mode: MetaAuthMode | None = None
     meta_redirect_uri: str | None = None
     meta_api_version: str | None = None
 
@@ -99,10 +103,12 @@ class StorageTestRequest(BaseModel):
 
 
 class MetaTestRequest(BaseModel):
-    """Optional override fields to validate Meta Instagram Login configuration."""
+    """Optional override fields to validate Meta OAuth configuration."""
 
     meta_app_id: str | None = None
     meta_app_secret: str | None = None
+    meta_config_id: str | None = None
+    meta_auth_mode: MetaAuthMode | None = None
     meta_redirect_uri: str | None = None
     meta_api_version: str | None = None
 
@@ -181,9 +187,17 @@ def _build_config_response(
 ) -> IntegrationConfigResponse:
     meta_app_id = clean_configured_value(effective.meta_app_id)
     has_meta_secret = is_configured_value(effective.meta_app_secret.get_secret_value())
+    meta_config_id = clean_configured_value(effective.meta_config_id)
     has_enc_key = is_configured_value(effective.token_encryption_key.get_secret_value())
     s3_access_key = clean_configured_value(effective.s3_access_key_id)
     has_s3_secret = is_configured_value(effective.s3_secret_access_key.get_secret_value())
+    needs_config_id = effective.meta_auth_mode == "unified_login"
+    meta_configured = bool(
+        meta_app_id
+        and has_meta_secret
+        and has_enc_key
+        and (meta_config_id if needs_config_id else True)
+    )
 
     return IntegrationConfigResponse(
         storage_backend=effective.storage_backend,
@@ -199,9 +213,11 @@ def _build_config_response(
         has_s3_secret_access_key=has_s3_secret,
         meta_app_id=meta_app_id,
         has_meta_app_secret=has_meta_secret,
+        meta_config_id=meta_config_id,
+        meta_auth_mode=effective.meta_auth_mode,
         meta_redirect_uri=effective.meta_redirect_uri,
         meta_api_version=effective.meta_api_version,
-        meta_configured=bool(meta_app_id and has_meta_secret and has_enc_key),
+        meta_configured=meta_configured,
         max_upload_mb=effective.max_upload_mb,
         app_env=effective.app_env,
         default_media_root=base.local_media_dir,
@@ -418,6 +434,12 @@ async def update_integrations_config(
 
     if payload.meta_app_secret is not None and payload.meta_app_secret.strip():
         updates["meta_app_secret"] = payload.meta_app_secret.strip()
+
+    if payload.meta_config_id is not None:
+        updates["meta_config_id"] = payload.meta_config_id.strip()
+
+    if payload.meta_auth_mode is not None:
+        updates["meta_auth_mode"] = payload.meta_auth_mode
 
     if payload.meta_redirect_uri is not None:
         validated_redirect = _validate_optional_http_url(
@@ -668,6 +690,10 @@ async def test_meta_configuration(
         if payload.meta_app_secret and payload.meta_app_secret.strip()
         else effective.meta_app_secret.get_secret_value()
     )
+    auth_mode: MetaAuthMode = payload.meta_auth_mode or effective.meta_auth_mode
+    config_id = clean_configured_value(
+        payload.meta_config_id if payload.meta_config_id is not None else effective.meta_config_id
+    )
     redirect_uri = (
         payload.meta_redirect_uri
         if payload.meta_redirect_uri is not None
@@ -684,15 +710,23 @@ async def test_meta_configuration(
         return ConnectionTestResponse(
             ok=False,
             mode="meta",
-            provider="instagram",
-            message="Preencha o Meta App ID e o Meta App Secret para validar o Instagram Login.",
+            provider=auth_mode,
+            message="Preencha o App ID e o App Secret da Meta para validar o OAuth.",
+        )
+
+    if auth_mode == "unified_login" and not config_id:
+        return ConnectionTestResponse(
+            ok=False,
+            mode="meta",
+            provider=auth_mode,
+            message="Preencha o Config ID do Login Unificado gerado no painel da Meta.",
         )
 
     if not enc_key:
         return ConnectionTestResponse(
             ok=False,
             mode="meta",
-            provider="instagram",
+            provider=auth_mode,
             message="TOKEN_ENCRYPTION_KEY não está configurada no ambiente.",
         )
 
@@ -701,7 +735,7 @@ async def test_meta_configuration(
         return ConnectionTestResponse(
             ok=False,
             mode="meta",
-            provider="instagram",
+            provider=auth_mode,
             message="Redirect URI inválida; informe uma URL HTTP/HTTPS completa.",
         )
 
@@ -710,20 +744,24 @@ async def test_meta_configuration(
         app_secret=app_secret,
         redirect_uri=redirect_uri,
         api_version=api_version,
+        auth_mode=auth_mode,
+        config_id=config_id,
     )
     auth_url = client.build_authorize_url("healthcheck-state")
     https_ready = parsed_redirect.scheme.lower() == "https"
+    mode_label = "Login Unificado" if auth_mode == "unified_login" else "Instagram Login"
     msg = (
-        "Credenciais do Instagram Login válidas e prontas para OAuth."
+        f"Credenciais do {mode_label} válidas e prontas para OAuth."
         if https_ready
-        else "Credenciais válidas. Em produção na Meta, configure uma Redirect URI HTTPS."
+        else f"Credenciais do {mode_label} válidas. Em produção, use Redirect URI HTTPS."
     )
     return ConnectionTestResponse(
         ok=True,
         mode="meta",
-        provider="instagram",
+        provider=auth_mode,
         message=msg,
         details={
+            "auth_mode": auth_mode,
             "authorize_host": urlsplit(auth_url).netloc,
             "api_version": api_version,
             "redirect_uri": redirect_uri,

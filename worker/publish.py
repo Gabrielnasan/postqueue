@@ -127,6 +127,7 @@ async def claim_post_for_publish(
             c.status,
             c.published_media_id,
             a.ig_user_id,
+            a.auth_mode,
             a.access_token_enc,
             a.token_expires_at
         FROM claimed c
@@ -662,12 +663,6 @@ async def publish_post_async(
     """Claim and publish a single scheduled Reel post idempotently."""
     async def _run_with_conn(active_conn: psycopg.AsyncConnection[dict[str, Any]]) -> PublishResult:
         effective_settings, _ = await resolve_effective_settings_from_conn(active_conn, settings)
-        effective_client = meta_client or MetaInstagramClient(
-            app_id=effective_settings.meta_app_id,
-            app_secret=effective_settings.meta_app_secret.get_secret_value(),
-            redirect_uri=effective_settings.meta_redirect_uri,
-            api_version=effective_settings.meta_api_version,
-        )
         async with active_conn.transaction():
             claimed = await claim_post_for_publish(active_conn, post_id)
         if claimed is None:
@@ -676,6 +671,19 @@ async def publish_post_async(
                 post_id,
             )
             return PublishResult(post_id=post_id, status="skipped")
+
+        raw_mode = claimed.get("auth_mode")
+        account_auth_mode: Literal["unified_login", "instagram_login"] = (
+            "unified_login" if raw_mode == "unified_login" else "instagram_login"
+        )
+        effective_client = meta_client or MetaInstagramClient(
+            app_id=effective_settings.meta_app_id,
+            app_secret=effective_settings.meta_app_secret.get_secret_value(),
+            redirect_uri=effective_settings.meta_redirect_uri,
+            api_version=effective_settings.meta_api_version,
+            auth_mode=account_auth_mode,
+            config_id=effective_settings.meta_config_id,
+        )
 
         return await _publish_claimed_post(
             active_conn,

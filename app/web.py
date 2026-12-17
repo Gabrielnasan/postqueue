@@ -172,10 +172,12 @@ async def get_system_status(
     db_ok, queue_counts, accounts_count = await fetch_database_snapshot(pool)
     redis_ok = await check_redis_health(effective_settings.redis_url)
 
+    needs_config_id = effective_settings.meta_auth_mode == "unified_login"
     meta_configured = bool(
         is_configured_value(effective_settings.meta_app_id)
         and is_configured_value(effective_settings.meta_app_secret.get_secret_value())
         and is_configured_value(effective_settings.token_encryption_key.get_secret_value())
+        and (is_configured_value(effective_settings.meta_config_id) if needs_config_id else True)
     )
 
     services = [

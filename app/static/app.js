@@ -85,6 +85,8 @@
       s3SecretAccessKey: "",
       metaAppId: "",
       metaAppSecret: "",
+      metaAuthMode: "unified_login",
+      metaConfigId: "",
       metaRedirectUri: `${window.location.origin}/auth/instagram/callback`,
       metaApiVersion: "v22.0",
       hasS3Secret: false,
@@ -468,7 +470,7 @@
     setTimeout(() => el.remove(), 4200);
   }
 
-  async function apiJson(url, options = {}) {
+  async function apiRequest(url, options = {}) {
     const resp = await fetch(url, {
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
       ...options,
@@ -484,6 +486,11 @@
       const detail = (data && (data.detail || data.message)) || `HTTP ${resp.status}`;
       throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
     }
+    return { data, headers: resp.headers };
+  }
+
+  async function apiJson(url, options = {}) {
+    const { data } = await apiRequest(url, options);
     return data;
   }
 
@@ -508,6 +515,8 @@
     f.s3SecretAccessKey = "";
     f.metaAppId = cfg.meta_app_id || "";
     f.metaAppSecret = "";
+    f.metaAuthMode = cfg.meta_auth_mode || "unified_login";
+    f.metaConfigId = cfg.meta_config_id || "";
     f.metaRedirectUri = cfg.meta_redirect_uri || `${window.location.origin}/auth/instagram/callback`;
     f.metaApiVersion = cfg.meta_api_version || "v22.0";
     f.hasS3Secret = Boolean(cfg.has_s3_secret_access_key);
@@ -1711,6 +1720,7 @@
                 .map((acc, idx) => {
                   const expiresAt = new Date(acc.token_expires_at);
                   const expired = expiresAt <= new Date();
+                  const isUnified = acc.auth_mode === "unified_login";
                   return `
                     <article class="profile-card">
                       <div class="profile-cover${idx % 2 === 1 ? " alt" : ""}">
@@ -1720,7 +1730,7 @@
                         <div class="profile-head">
                           <div>
                             <h3 class="profile-name">@${escapeHtml(acc.username)}</h3>
-                            <span class="profile-sub">Instagram / ${escapeHtml(acc.account_type === "business" ? "Business" : "Creator")}</span>
+                            <span class="profile-sub">Instagram / ${escapeHtml(acc.account_type === "business" ? "Business" : "Creator")} · ${isUnified ? "Login Unificado" : "Instagram Login"}</span>
                           </div>
                           <span class="pill ${expired ? "pill-failed" : "pill-active"}">
                             <span class="pill-dot"></span>${expired ? "Token expirado" : "Ativa"}
@@ -1735,6 +1745,14 @@
                             <span class="profile-meta-label">Expira em</span>
                             <strong>${formatShortDateTime(acc.token_expires_at)}</strong>
                           </div>
+                          ${
+                            acc.client_business_id
+                              ? `<div class="profile-meta-row">
+                                  <span class="profile-meta-label">Portfólio Meta</span>
+                                  <code>${escapeHtml(acc.client_business_id)}</code>
+                                </div>`
+                              : ""
+                          }
                           <div class="profile-meta-row">
                             <span class="profile-meta-label">Permissões</span>
                             <button type="button" class="section-link" data-acc-perms="${escapeHtml(acc.username)}">Ver detalhes ↗</button>
@@ -1755,7 +1773,7 @@
             </div>`
           : `<div class="empty-state" style="margin-bottom:30px;">
               <h3>Nenhuma conta conectada</h3>
-              <p>Use o Instagram Login oficial (sem Página do Facebook) para conectar sua conta Business ou Creator.</p>
+              <p>Use o Login Unificado da Meta (ou Token / Instagram Login) para conectar suas contas Business ou Creator.</p>
             </div>`
       }
 
@@ -2208,7 +2226,9 @@
   function buildMetaPayload() {
     const f = state.integrationForm;
     const payload = {
+      meta_auth_mode: f.metaAuthMode || "unified_login",
       meta_app_id: f.metaAppId.trim(),
+      meta_config_id: f.metaConfigId.trim(),
       meta_redirect_uri: f.metaRedirectUri.trim(),
       meta_api_version: f.metaApiVersion.trim() || "v22.0",
     };
@@ -2362,26 +2382,44 @@
           <div class="section-head">
             <div>
               <div class="mono-caption" style="margin-bottom:4px;">02  /  API OFICIAL DA META</div>
-              <h2 class="section-title">Instagram Login (Business / Creator)</h2>
+              <h2 class="section-title">${f.metaAuthMode === "unified_login" ? "Login Unificado da Meta (Recomendado)" : "Instagram Login (Legado)"}</h2>
             </div>
             <span class="pill ${f.metaConfigured ? "pill-active" : "pill-degraded"}">
               <span class="pill-dot"></span>${f.metaConfigured ? "Credenciais salvas" : "Credenciais pendentes"}
             </span>
           </div>
 
+          <div class="format-tabs" style="grid-template-columns:1fr 1fr;margin-bottom:16px;">
+            <button type="button" class="format-tab${f.metaAuthMode === "unified_login" ? " active" : ""}" data-meta-auth-mode="unified_login">
+              Login Unificado (Meta App + Config ID)
+            </button>
+            <button type="button" class="format-tab${f.metaAuthMode === "instagram_login" ? " active" : ""}" data-meta-auth-mode="instagram_login">
+              Instagram Login (Legado)
+            </button>
+          </div>
+
           <div class="form-grid-2">
             <div class="field-group">
-              <label class="field-label" for="cfg-meta-id">Instagram App ID</label>
-              <input id="cfg-meta-id" class="text-input" type="text" value="${escapeHtml(f.metaAppId)}" placeholder="ID em Instagram → API setup with Instagram business login" autocomplete="off" />
+              <label class="field-label" for="cfg-meta-id">${f.metaAuthMode === "unified_login" ? "Meta App ID" : "Instagram App ID"}</label>
+              <input id="cfg-meta-id" class="text-input" type="text" value="${escapeHtml(f.metaAppId)}" placeholder="${f.metaAuthMode === "unified_login" ? "ID do app em developers.facebook.com" : "ID em Instagram → API setup with Instagram business login"}" autocomplete="off" />
             </div>
 
             <div class="field-group">
               <label class="field-label" for="cfg-meta-secret">
-                <span>Instagram App Secret</span>
+                <span>${f.metaAuthMode === "unified_login" ? "Meta App Secret" : "Instagram App Secret"}</span>
                 ${f.hasMetaSecret ? `<span class="pill pill-active" style="padding:2px 8px;font-size:11px;"><span class="pill-dot"></span>Secret salvo</span>` : ""}
               </label>
-              <input id="cfg-meta-secret" class="text-input" type="password" value="${escapeHtml(f.metaAppSecret)}" placeholder="${f.hasMetaSecret ? "•••••••• (criptografado no banco)" : "App Secret do Instagram na Meta"}" autocomplete="new-password" />
+              <input id="cfg-meta-secret" class="text-input" type="password" value="${escapeHtml(f.metaAppSecret)}" placeholder="${f.hasMetaSecret ? "•••••••• (criptografado no banco)" : "App Secret do aplicativo na Meta"}" autocomplete="new-password" />
             </div>
+
+            ${
+              f.metaAuthMode === "unified_login"
+                ? `<div class="field-group">
+                    <label class="field-label" for="cfg-meta-config-id">Config ID (Facebook Login for Business)</label>
+                    <input id="cfg-meta-config-id" class="text-input" type="text" value="${escapeHtml(f.metaConfigId)}" placeholder="ID da configuração com instagram_basic e instagram_content_publish" autocomplete="off" />
+                  </div>`
+                : ""
+            }
 
             <div class="field-group">
               <label class="field-label" for="cfg-meta-redirect">Redirect URI (OAuth Callback)</label>
@@ -2490,8 +2528,18 @@
     const s3SecEl = document.getElementById("cfg-s3-secret");
     if (s3SecEl) s3SecEl.oninput = (e) => { f.s3SecretAccessKey = e.target.value; };
 
+    root.querySelectorAll("[data-meta-auth-mode]").forEach((btn) => {
+      btn.onclick = () => {
+        f.metaAuthMode = btn.getAttribute("data-meta-auth-mode") || "unified_login";
+        f.metaTestResult = null;
+        render();
+      };
+    });
+
     document.getElementById("cfg-meta-id").oninput = (e) => { f.metaAppId = e.target.value; };
     document.getElementById("cfg-meta-secret").oninput = (e) => { f.metaAppSecret = e.target.value; };
+    const cfgMetaConfigEl = document.getElementById("cfg-meta-config-id");
+    if (cfgMetaConfigEl) cfgMetaConfigEl.oninput = (e) => { f.metaConfigId = e.target.value; };
     document.getElementById("cfg-meta-redirect").oninput = (e) => { f.metaRedirectUri = e.target.value; };
     document.getElementById("cfg-meta-version").oninput = (e) => { f.metaApiVersion = e.target.value; };
     document.getElementById("cfg-use-origin-btn").onclick = () => {
@@ -2588,6 +2636,7 @@
 
   function openConnectMetaModal(initialTab = "token") {
     let activeTab = initialTab === "oauth" ? "oauth" : "token";
+    let tokenAuthMode = "auto";
     let tokenValue = "";
     let expiresDays = 60;
     let errorMsg = "";
@@ -2598,11 +2647,12 @@
     modal.className = "modal-backdrop";
 
     const draw = () => {
+      const isUnifiedOAuth = f.metaAuthMode === "unified_login";
       modal.innerHTML = `
         <div class="modal-card">
           <div class="modal-head">
             <div>
-              <div class="mono-caption" style="margin-bottom:4px;">INSTAGRAM LOGIN OFICIAL</div>
+              <div class="mono-caption" style="margin-bottom:4px;">API OFICIAL DA META</div>
               <h2 class="section-title">Conectar conta do Instagram</h2>
             </div>
             <button type="button" class="btn btn-secondary btn-sm" id="modal-close-btn">Fechar</button>
@@ -2610,26 +2660,30 @@
 
           <div class="format-tabs" style="grid-template-columns:1fr 1fr;margin-bottom:16px;">
             <button type="button" class="format-tab${activeTab === "token" ? " active" : ""}" data-meta-tab="token">Token oficial da Meta</button>
-            <button type="button" class="format-tab${activeTab === "oauth" ? " active" : ""}" data-meta-tab="oauth">OAuth (Instagram Login)</button>
+            <button type="button" class="format-tab${activeTab === "oauth" ? " active" : ""}" data-meta-tab="oauth">OAuth (Meta / Instagram)</button>
           </div>
 
           ${
             activeTab === "token"
               ? `
+                <div class="format-tabs" style="grid-template-columns:1fr 1fr 1fr;margin-bottom:12px;">
+                  <button type="button" class="format-tab${tokenAuthMode === "auto" ? " active" : ""}" data-token-auth-mode="auto">Detectar automático</button>
+                  <button type="button" class="format-tab${tokenAuthMode === "unified_login" ? " active" : ""}" data-token-auth-mode="unified_login">Login Unificado (EAA)</button>
+                  <button type="button" class="format-tab${tokenAuthMode === "instagram_login" ? " active" : ""}" data-token-auth-mode="instagram_login">Instagram Login (IGAA)</button>
+                </div>
                 <div class="panel-card" style="background:var(--stone);margin-bottom:14px;padding:12px 14px;">
                   <div style="font-size:12.5px;line-height:1.55;">
-                    <strong>1.</strong> No painel da Meta (<code>developers.facebook.com</code>), abra <strong>Instagram → API setup with Instagram business login</strong>.<br/>
-                    <strong>2.</strong> Clique em <strong>Generate token</strong> na sua conta <strong>Business ou Creator</strong> e autorize.<br/>
-                    <strong>3.</strong> Cole o token abaixo para validar na API oficial e salvar criptografado no PostgreSQL.
+                    <strong>Login Unificado (<code>EAA...</code>):</strong> tokens do Facebook Login for Business importam automaticamente todas as contas Instagram Business/Creator vinculadas em <code>/me/assigned_instagram_accounts</code>.<br/>
+                    <strong>Instagram Login legado (<code>IGAA...</code>):</strong> tokens gerados em <em>API setup with Instagram business login</em> conectam diretamente via <code>graph.instagram.com</code>.
                   </div>
                 </div>
                 <div class="field-group" style="margin-bottom:12px;">
                   <label class="field-label" for="meta-direct-token-input">Token gerado na Meta</label>
-                  <input id="meta-direct-token-input" class="text-input" type="password" value="${escapeHtml(tokenValue)}" placeholder="IGAA..." autocomplete="off" />
+                  <input id="meta-direct-token-input" class="text-input" type="password" value="${escapeHtml(tokenValue)}" placeholder="${tokenAuthMode === "instagram_login" ? "IGAA..." : tokenAuthMode === "unified_login" ? "EAA..." : "EAA... ou IGAA..."}" autocomplete="off" />
                 </div>
                 <div class="field-group" style="margin-bottom:16px;">
-                  <label class="field-label" for="meta-token-days-input">Validade estimada (dias)</label>
-                  <input id="meta-token-days-input" class="text-input" type="number" min="1" max="90" value="${expiresDays}" />
+                  <label class="field-label" for="meta-token-days-input">Validade estimada (1 a 365 dias)</label>
+                  <input id="meta-token-days-input" class="text-input" type="number" min="1" max="365" value="${expiresDays}" />
                 </div>
                 <div class="toolbar-group" style="justify-content:flex-end;">
                   <button type="button" class="btn btn-primary" id="meta-token-submit-btn"${busy ? " disabled" : ""}>
@@ -2638,19 +2692,31 @@
                 </div>
               `
               : `
+                <div class="format-tabs" style="grid-template-columns:1fr 1fr;margin-bottom:12px;">
+                  <button type="button" class="format-tab${isUnifiedOAuth ? " active" : ""}" data-modal-meta-mode="unified_login">Login Unificado (Recomendado)</button>
+                  <button type="button" class="format-tab${!isUnifiedOAuth ? " active" : ""}" data-modal-meta-mode="instagram_login">Instagram Login (Legado)</button>
+                </div>
                 <div class="form-grid-2" style="margin-bottom:12px;">
                   <div class="field-group">
-                    <label class="field-label" for="modal-meta-id">Instagram App ID</label>
-                    <input id="modal-meta-id" class="text-input" type="text" value="${escapeHtml(f.metaAppId)}" placeholder="ID do app Instagram" autocomplete="off" />
+                    <label class="field-label" for="modal-meta-id">${isUnifiedOAuth ? "Meta App ID" : "Instagram App ID"}</label>
+                    <input id="modal-meta-id" class="text-input" type="text" value="${escapeHtml(f.metaAppId)}" placeholder="${isUnifiedOAuth ? "ID do app da Meta" : "ID do app Instagram"}" autocomplete="off" />
                   </div>
                   <div class="field-group">
                     <label class="field-label" for="modal-meta-secret">
-                      <span>Instagram App Secret</span>
+                      <span>${isUnifiedOAuth ? "Meta App Secret" : "Instagram App Secret"}</span>
                       ${f.hasMetaSecret ? `<span class="pill pill-active" style="padding:2px 8px;font-size:11px;"><span class="pill-dot"></span>Salvo</span>` : ""}
                     </label>
-                    <input id="modal-meta-secret" class="text-input" type="password" value="${escapeHtml(f.metaAppSecret)}" placeholder="${f.hasMetaSecret ? "•••••••• (mantido)" : "App Secret do Instagram"}" autocomplete="new-password" />
+                    <input id="modal-meta-secret" class="text-input" type="password" value="${escapeHtml(f.metaAppSecret)}" placeholder="${f.hasMetaSecret ? "•••••••• (mantido)" : "App Secret"}" autocomplete="new-password" />
                   </div>
                 </div>
+                ${
+                  isUnifiedOAuth
+                    ? `<div class="field-group" style="margin-bottom:12px;">
+                        <label class="field-label" for="modal-meta-config-id">Config ID (Facebook Login for Business)</label>
+                        <input id="modal-meta-config-id" class="text-input" type="text" value="${escapeHtml(f.metaConfigId)}" placeholder="ID da configuração na Meta" autocomplete="off" />
+                      </div>`
+                    : ""
+                }
                 <div class="field-group" style="margin-bottom:12px;">
                   <label class="field-label" for="modal-meta-redirect">Redirect URI (cadastre exatamente esta URL na Meta)</label>
                   <div class="input-with-btn">
@@ -2660,7 +2726,7 @@
                 </div>
                 <div class="toolbar-group" style="justify-content:flex-end;">
                   <button type="button" class="btn btn-primary" id="meta-oauth-launch-btn"${busy ? " disabled" : ""}>
-                    ${busy ? "Salvando..." : "Salvar e abrir Instagram Login"}
+                    ${busy ? "Salvando..." : isUnifiedOAuth ? "Salvar e abrir Login Unificado" : "Salvar e abrir Instagram Login"}
                   </button>
                 </div>
               `
@@ -2681,6 +2747,13 @@
       });
 
       if (activeTab === "token") {
+        modal.querySelectorAll("[data-token-auth-mode]").forEach((btn) => {
+          btn.onclick = () => {
+            tokenAuthMode = btn.getAttribute("data-token-auth-mode") || "auto";
+            errorMsg = "";
+            draw();
+          };
+        });
         const tokInput = document.getElementById("meta-direct-token-input");
         const daysInput = document.getElementById("meta-token-days-input");
         tokInput.oninput = (e) => { tokenValue = e.target.value; };
@@ -2700,15 +2773,21 @@
           errorMsg = "";
           draw();
           try {
-            const acc = await apiJson("/auth/instagram/token", {
+            const { data: acc, headers } = await apiRequest("/auth/instagram/token", {
               method: "POST",
               body: JSON.stringify({
                 access_token: tokenValue.trim(),
                 expires_in_days: expiresDays,
+                auth_mode: tokenAuthMode,
               }),
             });
+            const importedCount = Number(headers.get("X-Connected-Accounts-Count") || "1");
             closeModal();
-            showToast(`Conta @${acc.username} conectada com sucesso!`);
+            showToast(
+              importedCount > 1
+                ? `${importedCount} contas conectadas (principal: @${acc.username})!`
+                : `Conta @${acc.username} conectada com sucesso!`
+            );
             await loadAllData();
             navigate("accounts");
           } catch (err) {
@@ -2718,8 +2797,17 @@
           }
         };
       } else {
+        modal.querySelectorAll("[data-modal-meta-mode]").forEach((btn) => {
+          btn.onclick = () => {
+            f.metaAuthMode = btn.getAttribute("data-modal-meta-mode") || "unified_login";
+            errorMsg = "";
+            draw();
+          };
+        });
         document.getElementById("modal-meta-id").oninput = (e) => { f.metaAppId = e.target.value; };
         document.getElementById("modal-meta-secret").oninput = (e) => { f.metaAppSecret = e.target.value; };
+        const modalConfigEl = document.getElementById("modal-meta-config-id");
+        if (modalConfigEl) modalConfigEl.oninput = (e) => { f.metaConfigId = e.target.value; };
         document.getElementById("modal-meta-redirect").oninput = (e) => { f.metaRedirectUri = e.target.value; };
         document.getElementById("modal-use-origin-btn").onclick = () => {
           f.metaRedirectUri = `${window.location.origin}/auth/instagram/callback`;
@@ -2727,12 +2815,17 @@
         };
         document.getElementById("meta-oauth-launch-btn").onclick = async () => {
           if (state.demoMode) {
-            errorMsg = "Saia do modo demonstração para iniciar o Instagram Login.";
+            errorMsg = "Saia do modo demonstração para iniciar o login oficial.";
             draw();
             return;
           }
           if (!f.metaAppId.trim() || (!f.metaAppSecret.trim() && !f.hasMetaSecret)) {
-            errorMsg = "Informe o Instagram App ID e o Instagram App Secret.";
+            errorMsg = "Informe o App ID e o App Secret.";
+            draw();
+            return;
+          }
+          if (f.metaAuthMode === "unified_login" && !f.metaConfigId.trim()) {
+            errorMsg = "Informe o Config ID para o Login Unificado.";
             draw();
             return;
           }
@@ -2787,6 +2880,8 @@
         </div>
         <div class="profile-meta-list" style="margin-bottom:16px;">
           <div class="profile-meta-row"><span class="profile-meta-label">Tipo de conta</span><strong>${escapeHtml(acc.account_type)}</strong></div>
+          <div class="profile-meta-row"><span class="profile-meta-label">Autenticação</span><strong>${acc.auth_mode === "unified_login" ? "Login Unificado (Meta)" : "Instagram Login"}</strong></div>
+          ${acc.client_business_id ? `<div class="profile-meta-row"><span class="profile-meta-label">Portfólio Empresarial</span><code>${escapeHtml(acc.client_business_id)}</code></div>` : ""}
           <div class="profile-meta-row"><span class="profile-meta-label">IG User ID</span><code>${escapeHtml(acc.ig_user_id)}</code></div>
           <div class="profile-meta-row"><span class="profile-meta-label">Token válido até</span><strong>${formatShortDateTime(acc.token_expires_at)}</strong></div>
         </div>

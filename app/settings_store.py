@@ -18,6 +18,7 @@ PLACEHOLDER_VALUES: frozenset[str] = frozenset(
     {
         "your_meta_app_id",
         "your_meta_app_secret",
+        "your_meta_config_id",
         "change_me_s3_access_key",
         "change_me_s3_secret_key",
         "change_me_generate_fernet_key",
@@ -45,6 +46,8 @@ PLAIN_RUNTIME_KEYS: frozenset[str] = frozenset(
         "s3_region",
         "s3_access_key_id",
         "meta_app_id",
+        "meta_config_id",
+        "meta_auth_mode",
         "meta_redirect_uri",
         "meta_api_version",
     }
@@ -190,6 +193,8 @@ def apply_runtime_overrides(
             if key == "storage_backend" and raw_value not in {"local", "s3"}:
                 continue
             if key == "media_cleanup_policy" and raw_value not in {"none", "delete", "archive"}:
+                continue
+            if key == "meta_auth_mode" and raw_value not in {"unified_login", "instagram_login"}:
                 continue
             update_dict[key] = raw_value
 

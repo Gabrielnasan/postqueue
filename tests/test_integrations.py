@@ -16,13 +16,21 @@ from app.auth import OAUTH_STATE_COOKIE_NAME, get_meta_client
 from app.config import Settings
 from app.db import get_db_conn
 from app.main import create_app
-from app.meta import INSTAGRAM_GRAPH_BASE_URL, INSTAGRAM_OAUTH_TOKEN_URL, MetaInstagramClient
-from app.security import create_oauth_state, decrypt_token, generate_encryption_key
+from app.meta import (
+    FACEBOOK_GRAPH_BASE_URL,
+    FACEBOOK_OAUTH_DIALOG_BASE_URL,
+    INSTAGRAM_GRAPH_BASE_URL,
+    INSTAGRAM_OAUTH_TOKEN_URL,
+    MetaAPIError,
+    MetaInstagramClient,
+)
+from app.security import create_oauth_state, decrypt_token, encrypt_token, generate_encryption_key
 from app.settings_store import (
     apply_runtime_overrides,
     is_configured_value,
     save_runtime_overrides,
 )
+from worker.tokens import refresh_expiring_tokens_async
 
 
 class _CursorStub:
@@ -67,11 +75,40 @@ class _RuntimeSettingsConn:
             return _CursorStub()
 
         if "INSERT INTO accounts" in normalized and params is not None:
-            ig_user_id, username, account_type, token_enc, token_expires_at = params
             from datetime import UTC, datetime
             from uuid import uuid4
 
+            if len(params) == 7:
+                (
+                    ig_user_id,
+                    username,
+                    account_type,
+                    token_enc,
+                    token_expires_at,
+                    auth_mode,
+                    client_business_id,
+                ) = params
+            else:
+                ig_user_id, username, account_type, token_enc, token_expires_at = params
+                auth_mode = "instagram_login"
+                client_business_id = None
+
             now = datetime.now(UTC)
+            for existing in self.accounts:
+                if existing["ig_user_id"] == ig_user_id:
+                    existing.update(
+                        {
+                            "username": username,
+                            "account_type": account_type,
+                            "access_token_enc": token_enc,
+                            "token_expires_at": token_expires_at,
+                            "auth_mode": auth_mode,
+                            "client_business_id": client_business_id,
+                            "updated_at": now,
+                        }
+                    )
+                    return _CursorStub([existing])
+
             row = {
                 "id": uuid4(),
                 "ig_user_id": ig_user_id,
@@ -79,11 +116,36 @@ class _RuntimeSettingsConn:
                 "account_type": account_type,
                 "access_token_enc": token_enc,
                 "token_expires_at": token_expires_at,
+                "auth_mode": auth_mode,
+                "client_business_id": client_business_id,
                 "created_at": now,
                 "updated_at": now,
             }
             self.accounts.append(row)
             return _CursorStub([row])
+
+        if "FROM accounts WHERE token_expires_at > NOW()" in normalized and params is not None:
+            from datetime import UTC, datetime, timedelta
+
+            threshold_days, min_token_age_hours = params
+            now = datetime.now(UTC)
+            cutoff = now + timedelta(days=int(threshold_days))
+            age_cutoff = now - timedelta(hours=int(min_token_age_hours))
+            matches = [
+                acc
+                for acc in self.accounts
+                if now < acc["token_expires_at"] <= cutoff and acc["updated_at"] <= age_cutoff
+            ]
+            return _CursorStub(matches)
+
+        if "UPDATE accounts SET access_token_enc = %s" in normalized and params is not None:
+            token_enc, token_expires_at, target_id = params
+            for acc in self.accounts:
+                if acc["id"] == target_id:
+                    acc["access_token_enc"] = token_enc
+                    acc["token_expires_at"] = token_expires_at
+                    return _CursorStub([acc])
+            return _CursorStub()
 
         if normalized.startswith("DELETE FROM accounts") and params is not None:
             target_id = params[0]
@@ -400,7 +462,7 @@ def test_instagram_callback_redirects_browser_accept_html_and_returns_json_for_a
         follow_redirects=False,
     )
     assert browser_resp.status_code == 302
-    assert browser_resp.headers["location"] == "/?connected=meuestudio#accounts"
+    assert browser_resp.headers["location"] == "/?connected=meuestudio&count=1#accounts"
 
     state2 = create_oauth_state(enc_key)
     client.cookies.set(OAUTH_STATE_COOKIE_NAME, state2)
@@ -479,10 +541,11 @@ def test_connect_with_official_token_encrypts_and_rejects_personal(
     monkeypatch.setattr(
         auth_module,
         "build_token_verify_client",
-        lambda _s: MetaInstagramClient(
+        lambda _s, auth_mode="instagram_login": MetaInstagramClient(
             app_id="",
             app_secret="",
             redirect_uri="http://localhost:8000/auth/instagram/callback",
+            auth_mode=auth_mode,
             transport=transport,
         ),
     )
@@ -548,10 +611,11 @@ def test_account_quota_and_delete_endpoints(
     monkeypatch.setattr(
         auth_module,
         "build_token_verify_client",
-        lambda _s: MetaInstagramClient(
+        lambda _s, auth_mode="instagram_login": MetaInstagramClient(
             app_id="",
             app_secret="",
             redirect_uri="http://localhost:8000/auth/instagram/callback",
+            auth_mode=auth_mode,
             transport=transport,
         ),
     )
@@ -582,3 +646,304 @@ def test_account_quota_and_delete_endpoints(
 
     del_missing = client.delete(f"/auth/accounts/{account_id}")
     assert del_missing.status_code == 404
+
+
+def test_unified_login_migration_exists_with_expected_schema() -> None:
+    migration_path = (
+        Path(__file__).resolve().parent.parent / "migrations" / "003_unified_login.sql"
+    )
+    assert migration_path.is_file()
+    sql = migration_path.read_text(encoding="utf-8")
+    assert "ADD COLUMN IF NOT EXISTS auth_mode" in sql
+    assert "ADD COLUMN IF NOT EXISTS client_business_id" in sql
+    assert "'unified_login'" in sql
+
+
+@pytest.mark.asyncio
+async def test_unified_login_meta_client_oauth_and_publishing_urls() -> None:
+    requests_seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        path = request.url.path
+        if request.url.host == "graph.facebook.com" and path.endswith("/oauth/access_token"):
+            return httpx.Response(
+                200,
+                json={"access_token": "EAA_UNIFIED_SYS_TOKEN", "token_type": "bearer"},
+            )
+        if request.url.host == "graph.facebook.com" and path.endswith("/me"):
+            return httpx.Response(
+                200,
+                json={"id": "999001", "client_business_id": "123456789"},
+            )
+        if (
+            request.url.host == "graph.facebook.com"
+            and path.endswith("/me/assigned_instagram_accounts")
+        ):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "178410010", "username": "gdn.loja"},
+                        {"id": "178410011", "username": "canal.cortes"},
+                    ]
+                },
+            )
+        if request.url.host == "graph.facebook.com" and path.endswith(
+            "/178410010/content_publishing_limit"
+        ):
+            return httpx.Response(
+                200,
+                json={"data": [{"quota_usage": 2, "config": {"quota_total": 100}}]},
+            )
+        if request.url.host == "graph.facebook.com" and path.endswith("/178410010/media"):
+            return httpx.Response(200, json={"id": "container_unified_1"})
+        return httpx.Response(404, json={"error": {"message": "unexpected path"}})
+
+    client = MetaInstagramClient(
+        app_id="meta_app_001",
+        app_secret="meta_secret_001",
+        redirect_uri="http://localhost:8000/auth/instagram/callback",
+        api_version="v22.0",
+        auth_mode="unified_login",
+        config_id="cfg_988001",
+        transport=httpx.MockTransport(handler),
+    )
+    assert client.graph_base_url == FACEBOOK_GRAPH_BASE_URL
+
+    authorize_url = client.build_authorize_url("state_abc")
+    assert authorize_url.startswith(f"{FACEBOOK_OAUTH_DIALOG_BASE_URL}/v22.0/dialog/oauth?")
+    assert "config_id=cfg_988001" in authorize_url
+    assert "client_id=meta_app_001" in authorize_url
+
+    token = await client.exchange_code_for_unified_token("code_123")
+    assert token.access_token == "EAA_UNIFIED_SYS_TOKEN"
+    assert token.expires_in > 0
+
+    profiles, business_id = await client.get_unified_assigned_accounts(token.access_token)
+    assert business_id == "123456789"
+    assert [p.username for p in profiles] == ["gdn.loja", "canal.cortes"]
+    assert all(p.auth_mode == "unified_login" for p in profiles)
+    assert all(p.client_business_id == "123456789" for p in profiles)
+
+    quota = await client.get_content_publishing_limit("178410010", token.access_token)
+    assert quota.quota_usage == 2
+    assert quota.quota_total == 100
+
+    container_id = await client.create_reel_container(
+        ig_user_id="178410010",
+        access_token=token.access_token,
+        video_url="https://cdn.example.com/reel.mp4",
+        caption="Teste unified",
+    )
+    assert container_id == "container_unified_1"
+    assert all(req.url.host == "graph.facebook.com" for req in requests_seen)
+
+
+@pytest.mark.asyncio
+async def test_unified_login_empty_assigned_accounts_raises() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/me"):
+            return httpx.Response(200, json={"id": "999002"})
+        if request.url.path.endswith("/me/assigned_instagram_accounts"):
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(404)
+
+    client = MetaInstagramClient(
+        app_id="meta_app_001",
+        app_secret="meta_secret_001",
+        redirect_uri="http://localhost:8000/auth/instagram/callback",
+        auth_mode="unified_login",
+        config_id="cfg_988001",
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(MetaAPIError, match="assigned_instagram_accounts"):
+        await client.get_unified_assigned_accounts("EAA_EMPTY_ACCOUNTS")
+
+
+def test_connect_unified_token_imports_multiple_accounts_and_allows_365_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enc_key = generate_encryption_key()
+    conn = _RuntimeSettingsConn()
+    settings = Settings(
+        app_env="test",
+        auto_migrate=False,
+        token_encryption_key=enc_key,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "graph.facebook.com"
+        path = request.url.path
+        if path.endswith("/me"):
+            return httpx.Response(200, json={"id": "sys_01", "client_business_id": "biz_777"})
+        if path.endswith("/me/assigned_instagram_accounts"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "178420001", "username": "loja.demo.ig"},
+                        {"id": "178420002", "username": "canal.de.cortes"},
+                    ]
+                },
+            )
+        if path.endswith("/178420001/content_publishing_limit"):
+            return httpx.Response(
+                200,
+                json={"data": [{"quota_usage": 1, "config": {"quota_total": 100}}]},
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        auth_module,
+        "build_token_verify_client",
+        lambda _s, auth_mode="instagram_login": MetaInstagramClient(
+            app_id="",
+            app_secret="",
+            redirect_uri="http://localhost:8000/auth/instagram/callback",
+            auth_mode=auth_mode,
+            transport=transport,
+        ),
+    )
+
+    application = create_app(settings)
+    application.dependency_overrides[get_db_conn] = lambda: conn
+    client = TestClient(application)
+
+    resp = client.post(
+        "/auth/instagram/token",
+        json={"access_token": "EAA_UNIFIED_LONG_TOKEN", "expires_in_days": 120},
+    )
+    assert resp.status_code == 201
+    assert resp.headers.get("X-Connected-Accounts-Count") == "2"
+    body = resp.json()
+    assert body["username"] == "loja.demo.ig"
+    assert body["auth_mode"] == "unified_login"
+    assert body["client_business_id"] == "biz_777"
+    assert "EAA_UNIFIED_LONG_TOKEN" not in resp.text
+    assert len(conn.accounts) == 2
+
+    account_id = body["id"]
+    quota_resp = client.get(f"/auth/accounts/{account_id}/quota")
+    assert quota_resp.status_code == 200
+    assert quota_resp.json()["quota_usage"] == 1
+    assert quota_resp.json()["remaining"] == 99
+
+
+def test_integrations_config_and_test_support_unified_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = _RuntimeSettingsConn()
+    pool = _RuntimePool(conn)
+    monkeypatch.setattr(main_module, "create_pool", lambda _url: pool)
+
+    settings = Settings(
+        app_env="test",
+        auto_migrate=False,
+        database_url="postgresql://postqueue:test@localhost:5432/postqueue",
+        token_encryption_key=generate_encryption_key(),
+    )
+    application = create_app(settings)
+    application.dependency_overrides[get_db_conn] = lambda: conn
+
+    with TestClient(application) as client:
+        update_resp = client.put(
+            "/integrations/config",
+            json={
+                "meta_auth_mode": "unified_login",
+                "meta_app_id": "meta_app_test_1",
+                "meta_app_secret": "meta_secret_test_1",
+                "meta_config_id": "cfg_test_999",
+                "meta_redirect_uri": "http://localhost:8000/auth/instagram/callback",
+                "meta_api_version": "v22.0",
+            },
+        )
+        assert update_resp.status_code == 200
+        updated = update_resp.json()
+        assert updated["meta_auth_mode"] == "unified_login"
+        assert updated["meta_config_id"] == "cfg_test_999"
+        assert updated["meta_configured"] is True
+
+        missing_cfg = client.post(
+            "/integrations/meta/test",
+            json={
+                "meta_auth_mode": "unified_login",
+                "meta_app_id": "meta_app_test_1",
+                "meta_config_id": "",
+            },
+        )
+        assert missing_cfg.status_code == 200
+        assert missing_cfg.json()["ok"] is False
+        assert "Config ID" in missing_cfg.json()["message"]
+
+        ok_cfg = client.post(
+            "/integrations/meta/test",
+            json={
+                "meta_auth_mode": "unified_login",
+                "meta_app_id": "meta_app_test_1",
+                "meta_config_id": "cfg_test_999",
+            },
+        )
+        assert ok_cfg.status_code == 200
+        assert ok_cfg.json()["ok"] is True
+        assert "Login Unificado" in ok_cfg.json()["message"]
+
+
+@pytest.mark.asyncio
+async def test_refresh_unified_login_token_uses_fb_exchange_token() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    enc_key = generate_encryption_key()
+    conn = _RuntimeSettingsConn()
+    settings = Settings(
+        app_env="test",
+        auto_migrate=False,
+        token_encryption_key=enc_key,
+        meta_auth_mode="unified_login",
+        meta_app_id="meta_app_123",
+        meta_app_secret="meta_secret_456",
+        meta_config_id="cfg_123",
+        token_refresh_threshold_days=14,
+    )
+
+    expiring_at = datetime.now(UTC) + timedelta(days=3)
+    await conn.execute(
+        "INSERT INTO accounts VALUES (%s, %s, %s, %s, %s, %s, %s)",
+        (
+            "178430001",
+            "loja.demo.ig",
+            "business",
+            encrypt_token("EAA_OLD_TOKEN", enc_key),
+            expiring_at,
+            "unified_login",
+            "biz_111",
+        ),
+    )
+    conn.accounts[0]["updated_at"] = datetime.now(UTC) - timedelta(days=2)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "graph.facebook.com"
+        assert request.url.params.get("grant_type") == "fb_exchange_token"
+        assert request.url.params.get("fb_exchange_token") == "EAA_OLD_TOKEN"
+        return httpx.Response(
+            200,
+            json={"access_token": "EAA_REFRESHED_TOKEN", "expires_in": 5184000},
+        )
+
+    unified_client = MetaInstagramClient(
+        app_id="meta_app_123",
+        app_secret="meta_secret_456",
+        redirect_uri="http://localhost:8000/auth/instagram/callback",
+        auth_mode="unified_login",
+        config_id="cfg_123",
+        transport=httpx.MockTransport(handler),
+    )
+
+    summary = await refresh_expiring_tokens_async(
+        settings=settings,
+        meta_client=unified_client,
+        conn=conn,  # type: ignore[arg-type]
+    )
+    assert summary == {"checked": 1, "refreshed": 1, "failed": 0}
+    assert decrypt_token(conn.accounts[0]["access_token_enc"], enc_key) == "EAA_REFRESHED_TOKEN"

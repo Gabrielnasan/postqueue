@@ -29,6 +29,8 @@ class Settings(BaseSettings):
 
     meta_app_id: str = ""
     meta_app_secret: SecretStr = SecretStr("")
+    meta_config_id: str = ""
+    meta_auth_mode: Literal["unified_login", "instagram_login"] = "instagram_login"
     meta_redirect_uri: str = "http://localhost:8000/auth/instagram/callback"
     meta_api_version: str = "v22.0"
 
