@@ -891,7 +891,7 @@
                 </div>`
               : `<div class="empty-state">
                   <h3>Nenhuma conta conectada</h3>
-                  <p>Conecte sua conta Business ou Creator pelo Instagram Login oficial.</p>
+                  <p>Conecte sua conta Business ou Creator pela API oficial da Meta.</p>
                   <button type="button" class="btn btn-primary btn-sm" data-connect-meta="token">+ Conectar com a Meta</button>
                 </div>`
           }
@@ -1780,7 +1780,7 @@
       <div class="section-head">
         <h2 class="section-title">Adicionar uma conta</h2>
         <div class="toolbar-group">
-          <button type="button" class="btn btn-secondary" id="accounts-go-settings">Configurar OAuth</button>
+          <button type="button" class="btn btn-secondary" id="accounts-go-settings">Configurar Storage / Meta</button>
           <button type="button" class="btn btn-primary" data-connect-meta="token">+ Conectar com a Meta</button>
         </div>
       </div>
@@ -1794,7 +1794,7 @@
         <div class="onboarding-card">
           <div class="onboarding-top"><span>02</span><span>→</span></div>
           <h3 class="onboarding-title">Autorize o acesso</h3>
-          <p class="onboarding-desc">Confira e aceite as permissões no Instagram Login; tokens de longa duração são criptografados no banco.</p>
+          <p class="onboarding-desc">Confira e aceite as permissões no Login OAuth (Meta) ou cole seu token oficial; tokens são criptografados no banco.</p>
         </div>
         <div class="onboarding-card">
           <div class="onboarding-top"><span>03</span><span>↗</span></div>
@@ -2461,7 +2461,7 @@
             <span class="mono-caption">AMBIENTE ${escapeHtml((s?.app_env || "development").toUpperCase())}</span>
           </div>
           <div class="profile-meta-list" style="margin-bottom:0;">
-            <div class="profile-meta-row"><span class="profile-meta-label">Fluxo de autenticação</span><strong>Instagram Login (graph.instagram.com)</strong></div>
+            <div class="profile-meta-row"><span class="profile-meta-label">Fluxo de autenticação</span><strong>${f.metaAuthMode === "unified_login" ? "Login Unificado (graph.facebook.com)" : "Instagram Login (graph.instagram.com)"}</strong></div>
             <div class="profile-meta-row"><span class="profile-meta-label">Limite de upload de vídeo</span><strong>${s?.max_upload_mb || 300} MB (MP4 / MOV)</strong></div>
             <div class="profile-meta-row"><span class="profile-meta-label">Cota de publicação</span><strong>Consultada ao vivo via content_publishing_limit</strong></div>
           </div>
@@ -2660,7 +2660,7 @@
 
           <div class="format-tabs" style="grid-template-columns:1fr 1fr;margin-bottom:16px;">
             <button type="button" class="format-tab${activeTab === "token" ? " active" : ""}" data-meta-tab="token">Token oficial da Meta</button>
-            <button type="button" class="format-tab${activeTab === "oauth" ? " active" : ""}" data-meta-tab="oauth">OAuth (Meta / Instagram)</button>
+            <button type="button" class="format-tab${activeTab === "oauth" ? " active" : ""}" data-meta-tab="oauth">Login OAuth (Meta)</button>
           </div>
 
           ${
@@ -3014,22 +3014,33 @@
   }
 
   function openPermissionsModal(username) {
+    const acc = state.accounts.find((a) => a.username === username);
+    const isUnified = acc?.auth_mode === "unified_login";
     const modal = document.getElementById("modal-root");
     modal.className = "modal-backdrop";
     modal.innerHTML = `
       <div class="modal-card">
         <div class="modal-head">
           <div>
-            <div class="mono-caption" style="margin-bottom:4px;">INSTAGRAM LOGIN</div>
+            <div class="mono-caption" style="margin-bottom:4px;">${isUnified ? "LOGIN UNIFICADO DA META" : "INSTAGRAM LOGIN"}</div>
             <h2 class="section-title">Permissões de @${escapeHtml(username)}</h2>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" id="modal-close-btn">Fechar</button>
         </div>
-        <p style="font-size:13px;color:var(--muted);margin-top:0;">Escopos oficiais solicitados em <code>graph.instagram.com</code>:</p>
-        <ul style="font-size:13px;line-height:1.7;">
-          <li><code>instagram_business_basic</code> — leitura de perfil Business/Creator conectado.</li>
-          <li><code>instagram_business_content_publish</code> — criação e publicação de contêineres de Reels.</li>
-        </ul>
+        ${
+          isUnified
+            ? `<p style="font-size:13px;color:var(--muted);margin-top:0;">Escopos oficiais solicitados em <code>graph.facebook.com</code>:</p>
+               <ul style="font-size:13px;line-height:1.7;">
+                 <li><code>instagram_basic</code> — leitura de perfil e contas Instagram Business/Creator vinculadas.</li>
+                 <li><code>instagram_content_publish</code> — criação e publicação de contêineres de Reels.</li>
+                 <li><code>business_management</code> <em>(opcional)</em> — necessário apenas para renovação automática de tokens empresariais.</li>
+               </ul>`
+            : `<p style="font-size:13px;color:var(--muted);margin-top:0;">Escopos oficiais solicitados em <code>graph.instagram.com</code>:</p>
+               <ul style="font-size:13px;line-height:1.7;">
+                 <li><code>instagram_business_basic</code> — leitura de perfil Business/Creator conectado.</li>
+                 <li><code>instagram_business_content_publish</code> — criação e publicação de contêineres de Reels.</li>
+               </ul>`
+        }
       </div>
     `;
     document.getElementById("modal-close-btn").onclick = closeModal;
