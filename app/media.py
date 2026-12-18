@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from app.config import Settings
+from app.settings_store import get_effective_settings
 from app.storage import (
     InvalidMediaKeyError,
     LocalMediaStorage,
@@ -106,8 +107,8 @@ def is_valid_mp4_or_mov_header(header: bytes) -> bool:
     return True
 
 
-def _get_app_settings(request: Request) -> Settings:
-    return request.app.state.settings
+async def _get_app_settings(request: Request) -> Settings:
+    return await get_effective_settings(request)
 
 
 def _build_local_storage(settings: Settings) -> LocalMediaStorage:

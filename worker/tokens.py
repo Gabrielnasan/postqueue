@@ -18,6 +18,7 @@ from app.security import (
     decrypt_token,
     encrypt_token,
 )
+from app.settings_store import resolve_effective_settings_from_conn
 from worker.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -28,12 +29,40 @@ async def _refresh_single_account(
     *,
     account: dict[str, Any],
     client: MetaInstagramClient,
+    settings: Settings,
+    injected_client: MetaInstagramClient | None,
     encryption_key: str,
 ) -> bool:
     account_id = account["id"]
+    raw_mode = account.get("auth_mode")
+    account_auth_mode = "unified_login" if raw_mode == "unified_login" else "instagram_login"
+    active_client = (
+        injected_client
+        if injected_client is not None
+        else MetaInstagramClient(
+            app_id=settings.meta_app_id,
+            app_secret=settings.meta_app_secret.get_secret_value(),
+            redirect_uri=settings.meta_redirect_uri,
+            api_version=settings.meta_api_version,
+            auth_mode=account_auth_mode,
+            config_id=settings.meta_config_id,
+        )
+        if account_auth_mode == "unified_login"
+        else client
+    )
     try:
         current_token = decrypt_token(account["access_token_enc"], encryption_key)
-        new_token = await client.refresh_long_lived_token(current_token)
+        if account_auth_mode == "unified_login":
+            if not active_client.app_id.strip() or not active_client.app_secret.strip():
+                logger.warning(
+                    "Skipping Unified Login token refresh for account_id=%s "
+                    "(missing Meta App credentials)",
+                    account_id,
+                )
+                return False
+            new_token = await active_client.refresh_business_system_user_token(current_token)
+        else:
+            new_token = await active_client.refresh_long_lived_token(current_token)
         new_token_enc = encrypt_token(new_token.access_token, encryption_key)
         new_expires_at = datetime.now(UTC) + timedelta(seconds=new_token.expires_in)
 
@@ -61,12 +90,19 @@ async def _refresh_with_connection(
     conn: psycopg.AsyncConnection[dict[str, Any]],
     *,
     settings: Settings,
-    client: MetaInstagramClient,
+    meta_client: MetaInstagramClient | None,
     encryption_key: str,
 ) -> dict[str, int]:
+    effective_settings, _ = await resolve_effective_settings_from_conn(conn, settings)
+    client = meta_client or MetaInstagramClient(
+        app_id=effective_settings.meta_app_id,
+        app_secret=effective_settings.meta_app_secret.get_secret_value(),
+        redirect_uri=effective_settings.meta_redirect_uri,
+        api_version=effective_settings.meta_api_version,
+    )
     accounts = await get_accounts_needing_token_refresh(
         conn,
-        threshold_days=settings.token_refresh_threshold_days,
+        threshold_days=effective_settings.token_refresh_threshold_days,
     )
     checked = len(accounts)
     refreshed = 0
@@ -77,6 +113,8 @@ async def _refresh_with_connection(
             conn,
             account=account,
             client=client,
+            settings=effective_settings,
+            injected_client=meta_client,
             encryption_key=encryption_key,
         )
         if ok:
@@ -98,18 +136,11 @@ async def refresh_expiring_tokens_async(
     if not encryption_key:
         raise TokenEncryptionError("Token encryption key is not configured")
 
-    client = meta_client or MetaInstagramClient(
-        app_id=settings.meta_app_id,
-        app_secret=settings.meta_app_secret.get_secret_value(),
-        redirect_uri=settings.meta_redirect_uri,
-        api_version=settings.meta_api_version,
-    )
-
     if conn is not None:
         return await _refresh_with_connection(
             conn,
             settings=settings,
-            client=client,
+            meta_client=meta_client,
             encryption_key=encryption_key,
         )
 
@@ -121,7 +152,7 @@ async def refresh_expiring_tokens_async(
         return await _refresh_with_connection(
             managed_conn,
             settings=settings,
-            client=client,
+            meta_client=meta_client,
             encryption_key=encryption_key,
         )
 

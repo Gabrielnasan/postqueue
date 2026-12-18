@@ -12,11 +12,15 @@ from app.logging import redact_secrets
 INSTAGRAM_OAUTH_AUTHORIZE_URL = "https://www.instagram.com/oauth/authorize"
 INSTAGRAM_OAUTH_TOKEN_URL = "https://api.instagram.com/oauth/access_token"
 INSTAGRAM_GRAPH_BASE_URL = "https://graph.instagram.com"
+FACEBOOK_OAUTH_DIALOG_BASE_URL = "https://www.facebook.com"
+FACEBOOK_GRAPH_BASE_URL = "https://graph.facebook.com"
+DEFAULT_UNIFIED_TOKEN_TTL_SECONDS = 60 * 24 * 3600
 INSTAGRAM_LOGIN_SCOPES: tuple[str, ...] = (
     "instagram_business_basic",
     "instagram_business_content_publish",
 )
 
+MetaAuthMode = Literal["unified_login", "instagram_login"]
 ContainerStatusCode = Literal["IN_PROGRESS", "FINISHED", "ERROR", "EXPIRED", "PUBLISHED"]
 VALID_CONTAINER_STATUS_CODES: frozenset[str] = frozenset(
     {"IN_PROGRESS", "FINISHED", "ERROR", "EXPIRED", "PUBLISHED"}
@@ -84,11 +88,13 @@ class LongLivedTokenResponse:
 
 @dataclass(frozen=True, slots=True)
 class InstagramProfile:
-    """Minimal Instagram professional profile returned by /me."""
+    """Minimal Instagram professional profile returned by Meta Graph."""
 
     ig_user_id: str
     username: str
     account_type: Literal["business", "creator"]
+    auth_mode: MetaAuthMode = "instagram_login"
+    client_business_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +190,8 @@ class MetaInstagramClient:
         app_secret: str,
         redirect_uri: str,
         api_version: str = "v22.0",
+        auth_mode: MetaAuthMode = "instagram_login",
+        config_id: str = "",
         timeout_seconds: float = 15.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -191,8 +199,17 @@ class MetaInstagramClient:
         self.app_secret = app_secret
         self.redirect_uri = redirect_uri
         self.api_version = api_version
+        self.auth_mode: MetaAuthMode = auth_mode
+        self.config_id = config_id
         self.timeout_seconds = timeout_seconds
         self._transport = transport
+
+    @property
+    def graph_base_url(self) -> str:
+        """Return the official Graph API host for the active Meta auth mode."""
+        if self.auth_mode == "unified_login":
+            return FACEBOOK_GRAPH_BASE_URL
+        return INSTAGRAM_GRAPH_BASE_URL
 
     def _create_http_client(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(
@@ -205,7 +222,20 @@ class MetaInstagramClient:
         state: str,
         scopes: Sequence[str] = INSTAGRAM_LOGIN_SCOPES,
     ) -> str:
-        """Build the Instagram Login OAuth authorization URL."""
+        """Build the Meta OAuth authorization URL for Unified Login or Instagram Login."""
+        if self.auth_mode == "unified_login":
+            query = urlencode(
+                {
+                    "client_id": self.app_id,
+                    "redirect_uri": self.redirect_uri,
+                    "config_id": self.config_id,
+                    "response_type": "code",
+                    "override_default_response_type": "true",
+                    "state": state,
+                }
+            )
+            return f"{FACEBOOK_OAUTH_DIALOG_BASE_URL}/{self.api_version}/dialog/oauth?{query}"
+
         query = urlencode(
             {
                 "client_id": self.app_id,
@@ -217,7 +247,7 @@ class MetaInstagramClient:
         )
         return f"{INSTAGRAM_OAUTH_AUTHORIZE_URL}?{query}"
 
-    async def _request_payload(
+    async def _request_raw_json(
         self,
         method: str,
         url: str,
@@ -226,7 +256,7 @@ class MetaInstagramClient:
         data: dict[str, str] | None = None,
         network_error_message: str,
         api_error_fallback: str,
-    ) -> dict[str, Any]:
+    ) -> Any:
         try:
             async with self._create_http_client() as client:
                 response = await client.request(method, url, params=params, data=data)
@@ -237,13 +267,31 @@ class MetaInstagramClient:
             raise _build_meta_api_error(response, api_error_fallback)
 
         try:
-            raw_json = response.json()
+            return response.json()
         except ValueError as exc:
             raise MetaAPIError(
                 "Invalid JSON response from Meta API",
                 status_code=response.status_code,
             ) from exc
 
+    async def _request_payload(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict[str, str] | None = None,
+        data: dict[str, str] | None = None,
+        network_error_message: str,
+        api_error_fallback: str,
+    ) -> dict[str, Any]:
+        raw_json = await self._request_raw_json(
+            method,
+            url,
+            params=params,
+            data=data,
+            network_error_message=network_error_message,
+            api_error_fallback=api_error_fallback,
+        )
         return _unwrap_payload(raw_json)
 
     def _parse_long_lived_token(self, payload: dict[str, Any]) -> LongLivedTokenResponse:
@@ -361,6 +409,135 @@ class MetaInstagramClient:
         )
         return self._parse_long_lived_token(payload)
 
+    def _parse_unified_token(self, payload: dict[str, Any]) -> LongLivedTokenResponse:
+        access_token = payload.get("access_token")
+        if not isinstance(access_token, str) or not access_token.strip():
+            raise MetaAPIError("Meta API response missing access token")
+
+        raw_expires_in = payload.get("expires_in")
+        if isinstance(raw_expires_in, int) and not isinstance(raw_expires_in, bool):
+            expires_in = raw_expires_in if raw_expires_in > 0 else DEFAULT_UNIFIED_TOKEN_TTL_SECONDS
+        else:
+            expires_in = DEFAULT_UNIFIED_TOKEN_TTL_SECONDS
+
+        token_type = payload.get("token_type")
+        resolved_type = (
+            token_type.strip() if isinstance(token_type, str) and token_type.strip() else "bearer"
+        )
+        return LongLivedTokenResponse(
+            access_token=access_token.strip(),
+            token_type=resolved_type,
+            expires_in=expires_in,
+        )
+
+    async def exchange_code_for_unified_token(self, code: str) -> LongLivedTokenResponse:
+        """Exchange a Unified Login OAuth code for a Business System User token."""
+        clean_code = code.removesuffix("#_").strip()
+        if not clean_code:
+            raise MetaAPIError("Authorization code is empty")
+
+        payload = await self._request_payload(
+            "GET",
+            f"{FACEBOOK_GRAPH_BASE_URL}/{self.api_version}/oauth/access_token",
+            params={
+                "client_id": self.app_id,
+                "client_secret": self.app_secret,
+                "redirect_uri": self.redirect_uri,
+                "code": clean_code,
+            },
+            network_error_message="Failed to reach Meta Unified Login token endpoint",
+            api_error_fallback="Failed to exchange Unified Login authorization code",
+        )
+        return self._parse_unified_token(payload)
+
+    async def get_unified_assigned_accounts(
+        self,
+        access_token: str,
+    ) -> tuple[list[InstagramProfile], str | None]:
+        """Discover assigned Instagram accounts and business portfolio for a Unified token."""
+        client_business_id: str | None = None
+        try:
+            me_payload = await self._request_payload(
+                "GET",
+                f"{FACEBOOK_GRAPH_BASE_URL}/{self.api_version}/me",
+                params={
+                    "fields": "id,client_business_id",
+                    "access_token": access_token,
+                },
+                network_error_message="Failed to reach Meta business identity endpoint",
+                api_error_fallback="Failed to fetch business portfolio metadata",
+            )
+            raw_business_id = me_payload.get("client_business_id")
+            if isinstance(raw_business_id, str) and raw_business_id.strip():
+                client_business_id = raw_business_id.strip()
+        except MetaAPIError:
+            client_business_id = None
+
+        raw_assigned = await self._request_raw_json(
+            "GET",
+            f"{FACEBOOK_GRAPH_BASE_URL}/{self.api_version}/me/assigned_instagram_accounts",
+            params={
+                "fields": "id,username",
+                "access_token": access_token,
+            },
+            network_error_message="Failed to reach Meta assigned Instagram accounts endpoint",
+            api_error_fallback="Failed to fetch assigned Instagram accounts",
+        )
+
+        raw_items = raw_assigned.get("data") if isinstance(raw_assigned, dict) else None
+        if not isinstance(raw_items, list):
+            raise MetaAPIError("Unexpected response format from assigned_instagram_accounts")
+
+        profiles: list[InstagramProfile] = []
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            ig_user_id = str(item.get("id") or item.get("user_id") or "").strip()
+            username = str(item.get("username") or "").strip()
+            if not ig_user_id or not username:
+                continue
+            raw_type = item.get("account_type")
+            account_type: Literal["business", "creator"] = (
+                normalize_account_type(raw_type)
+                if isinstance(raw_type, str) and raw_type.strip()
+                else "business"
+            )
+            profiles.append(
+                InstagramProfile(
+                    ig_user_id=ig_user_id,
+                    username=username,
+                    account_type=account_type,
+                    auth_mode="unified_login",
+                    client_business_id=client_business_id,
+                )
+            )
+
+        if not profiles:
+            raise MetaAPIError(
+                "No Instagram accounts assigned to this Unified Login token "
+                "(/me/assigned_instagram_accounts returned empty)"
+            )
+        return profiles, client_business_id
+
+    async def refresh_business_system_user_token(
+        self,
+        access_token: str,
+    ) -> LongLivedTokenResponse:
+        """Refresh or exchange a Unified Login Business token via graph.facebook.com."""
+        payload = await self._request_payload(
+            "GET",
+            f"{FACEBOOK_GRAPH_BASE_URL}/{self.api_version}/oauth/access_token",
+            params={
+                "grant_type": "fb_exchange_token",
+                "client_id": self.app_id,
+                "client_secret": self.app_secret,
+                "fb_exchange_token": access_token,
+            },
+            network_error_message="Failed to reach Meta Unified token refresh endpoint",
+            api_error_fallback="Failed to refresh Unified Login token",
+        )
+        return self._parse_unified_token(payload)
+
     async def get_content_publishing_limit(
         self,
         ig_user_id: str,
@@ -369,7 +546,7 @@ class MetaInstagramClient:
         """Fetch live rolling-window publishing quota for an Instagram account."""
         payload = await self._request_payload(
             "GET",
-            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{ig_user_id}/content_publishing_limit",
+            f"{self.graph_base_url}/{self.api_version}/{ig_user_id}/content_publishing_limit",
             params={
                 "fields": "quota_usage,config",
                 "access_token": access_token,
@@ -413,7 +590,7 @@ class MetaInstagramClient:
         """Create a Reels media container on Meta Graph at publish time."""
         payload = await self._request_payload(
             "POST",
-            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{ig_user_id}/media",
+            f"{self.graph_base_url}/{self.api_version}/{ig_user_id}/media",
             data={
                 "media_type": "REELS",
                 "video_url": video_url,
@@ -437,7 +614,7 @@ class MetaInstagramClient:
         """Query the processing status of a Meta media container."""
         payload = await self._request_payload(
             "GET",
-            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{container_id}",
+            f"{self.graph_base_url}/{self.api_version}/{container_id}",
             params={
                 "fields": "status_code,status",
                 "access_token": access_token,
@@ -475,7 +652,7 @@ class MetaInstagramClient:
         """Publish a FINISHED Reels media container to the Instagram feed."""
         payload = await self._request_payload(
             "POST",
-            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{ig_user_id}/media_publish",
+            f"{self.graph_base_url}/{self.api_version}/{ig_user_id}/media_publish",
             data={
                 "creation_id": creation_id,
                 "access_token": access_token,
@@ -497,7 +674,7 @@ class MetaInstagramClient:
         """Fetch the permanent Instagram URL (permalink) for a published media object."""
         payload = await self._request_payload(
             "GET",
-            f"{INSTAGRAM_GRAPH_BASE_URL}/{self.api_version}/{media_id}",
+            f"{self.graph_base_url}/{self.api_version}/{media_id}",
             params={
                 "fields": "permalink",
                 "access_token": access_token,

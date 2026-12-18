@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from app.config import Settings
 from app.db import check_db_health
+from app.settings_store import is_configured_value, resolve_effective_settings_from_pool
 
 logger = logging.getLogger(__name__)
 
@@ -167,13 +168,16 @@ async def get_system_status(
 ) -> SystemStatusResponse:
     """Return service health, safe runtime config, and live queue counts."""
     pool = getattr(request.app.state, "db_pool", None)
+    effective_settings, _ = await resolve_effective_settings_from_pool(pool, settings)
     db_ok, queue_counts, accounts_count = await fetch_database_snapshot(pool)
-    redis_ok = await check_redis_health(settings.redis_url)
+    redis_ok = await check_redis_health(effective_settings.redis_url)
 
+    needs_config_id = effective_settings.meta_auth_mode == "unified_login"
     meta_configured = bool(
-        settings.meta_app_id.strip()
-        and settings.meta_app_secret.get_secret_value().strip()
-        and settings.token_encryption_key.get_secret_value().strip()
+        is_configured_value(effective_settings.meta_app_id)
+        and is_configured_value(effective_settings.meta_app_secret.get_secret_value())
+        and is_configured_value(effective_settings.token_encryption_key.get_secret_value())
+        and (is_configured_value(effective_settings.meta_config_id) if needs_config_id else True)
     )
 
     services = [
@@ -215,11 +219,11 @@ async def get_system_status(
 
     return SystemStatusResponse(
         version=APP_VERSION,
-        app_env=settings.app_env,
-        storage_backend=settings.storage_backend,
-        media_cleanup_policy=settings.media_cleanup_policy,
-        max_upload_mb=settings.max_upload_mb,
-        meta_api_version=settings.meta_api_version,
+        app_env=effective_settings.app_env,
+        storage_backend=effective_settings.storage_backend,
+        media_cleanup_policy=effective_settings.media_cleanup_policy,
+        max_upload_mb=effective_settings.max_upload_mb,
+        meta_api_version=effective_settings.meta_api_version,
         checked_at=datetime.now(UTC),
         overall_status=overall_status,
         services=services,

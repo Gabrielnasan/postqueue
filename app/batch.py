@@ -21,6 +21,7 @@ from app.posts import (
     create_scheduled_post,
     validate_media_url,
 )
+from app.settings_store import get_effective_settings
 from app.storage import (
     InvalidMediaKeyError,
     LocalMediaFile,
@@ -241,8 +242,8 @@ def _sort_local_files(files: list[LocalMediaFile], sort_by: str) -> list[LocalMe
     return sorted(files, key=lambda f: f.object_key.lower())
 
 
-def _get_app_settings(request: Request) -> Settings:
-    return request.app.state.settings
+async def _get_app_settings(request: Request) -> Settings:
+    return await get_effective_settings(request)
 
 
 @router.post("", status_code=status.HTTP_201_CREATED, response_model=BatchScheduleResponse)
