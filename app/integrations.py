@@ -599,8 +599,9 @@ async def test_storage_connection(
         parsed_host = (urlsplit(public_base).hostname or "").lower()
         is_localhost = parsed_host in LOCAL_TEST_HOSTS
         note = (
-            "Pasta acessível e gravável. Atenção: a URL usa localhost — para a Meta baixar "
-            "o vídeo ao publicar, use Cloudflare Tunnel (-Tunnel) ou um domínio HTTPS."
+            "Pasta acessível e gravável. No Login Unificado, o Postqueue envia vídeos locais "
+            "direto para a Meta (rupload.facebook.com) sem precisar de URL pública. Para fallback "
+            "ou Instagram Login legado, configure Cloudflare R2 ou use Cloudflare Tunnel (-Tunnel)."
             if is_localhost
             else "Pasta local pronta com URL pública configurada."
         )
@@ -623,9 +624,22 @@ async def test_storage_connection(
         else effective.s3_public_base_url
     ).strip()
     bucket = (payload.s3_bucket if payload.s3_bucket is not None else effective.s3_bucket).strip()
+    default_region = "auto" if provider == "r2" else "us-east-1"
     region = (
         payload.s3_region if payload.s3_region is not None else effective.s3_region
-    ).strip() or "us-east-1"
+    ).strip() or default_region
+    if provider == "r2":
+        public_host = (urlsplit(public_base).hostname or "").lower()
+        if not public_base.lower().startswith("https://") or public_host in LOCAL_TEST_HOSTS:
+            return ConnectionTestResponse(
+                ok=False,
+                mode="s3",
+                provider=provider,
+                message=(
+                    "No Cloudflare R2, a URL pública do bucket precisa ser HTTPS pública "
+                    "(ex.: https://pub-xxxx.r2.dev)."
+                ),
+            )
     access_key = clean_configured_value(
         payload.s3_access_key_id
         if payload.s3_access_key_id is not None

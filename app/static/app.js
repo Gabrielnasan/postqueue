@@ -1226,6 +1226,23 @@
                     placeholder="https://cdn.exemplo.com/cortes/reel-01.mp4"
                     value="${escapeHtml(c.mediaUrl)}"
                   />
+                  <div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);">
+                    <span>
+                      Entrega ativa:
+                      <strong>${
+                        state.integrationForm.storageProvider === "r2"
+                          ? "Cloudflare R2 (URL pública HTTPS)"
+                          : state.integrationForm.storageProvider === "local"
+                            ? /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(
+                                c.mediaUrl || state.integrationForm.localMediaPublicBaseUrl || "",
+                              )
+                              ? "Envio direto à Meta (rupload — Login Unificado)"
+                              : "Pasta local + URL pública HTTPS"
+                            : "S3 / MinIO"
+                      }</strong>
+                    </span>
+                    <button type="button" class="section-link" id="composer-go-settings">Alternar Pasta local / Cloudflare R2 →</button>
+                  </div>
                 `
                 : c.mode === "batch"
                   ? `
@@ -1387,6 +1404,11 @@
         state.composer.previewObjectUrl = "";
         refreshComposerValidationBanner();
       };
+    }
+
+    const compGoSettings = document.getElementById("composer-go-settings");
+    if (compGoSettings) {
+      compGoSettings.onclick = () => navigate("settings");
     }
 
     const batchUrlsInput = document.getElementById("batch-urls-input");
@@ -2319,14 +2341,20 @@
           </div>
 
           <div class="format-tabs" style="margin-bottom:18px;">
-            <button type="button" class="format-tab${isLocal ? " active" : ""}" data-storage-mode="local">Pasta local</button>
-            <button type="button" class="format-tab${isR2 ? " active" : ""}" data-storage-mode="r2">Cloudflare R2</button>
+            <button type="button" class="format-tab${isLocal ? " active" : ""}" data-storage-mode="local">Pasta local (Envio direto Meta)</button>
+            <button type="button" class="format-tab${isR2 ? " active" : ""}" data-storage-mode="r2">Cloudflare R2 (CDN pública)</button>
             <button type="button" class="format-tab${f.storageProvider === "s3" || f.storageProvider === "minio" ? " active" : ""}" data-storage-mode="s3">S3 / MinIO</button>
           </div>
 
           ${
             isLocal
               ? `
+                <div class="panel-card" style="background:var(--stone);margin-bottom:14px;padding:12px 14px;">
+                  <div style="font-size:12.5px;line-height:1.55;">
+                    <strong>Opção 1 (100% local):</strong> com <strong>Login Unificado</strong>, o Postqueue envia o arquivo MP4/MOV diretamente da pasta local para os servidores da Meta (<code>rupload.facebook.com</code>) na hora agendada, sem precisar de URL pública ou Cloudflare.<br/>
+                    <strong>Opção 2 (Fallback):</strong> caso algum Reel longo dê timeout no envio direto ou você use <em>Instagram Login legado</em>, alterne para a aba <strong>Cloudflare R2 (CDN pública)</strong> ao lado.
+                  </div>
+                </div>
                 <div class="form-grid-2">
                   <div class="field-group">
                     <label class="field-label" for="cfg-local-dir">Pasta monitorada (container)</label>
@@ -2338,9 +2366,9 @@
                   </div>
 
                   <div class="field-group">
-                    <label class="field-label" for="cfg-local-url">URL pública base dos arquivos</label>
-                    <input id="cfg-local-url" class="text-input" type="url" value="${escapeHtml(f.localMediaPublicBaseUrl)}" placeholder="https://seu-tunel.trycloudflare.com/media/files" />
-                    <p class="field-hint">Para a Meta baixar vídeos em produção, rode com <code>.\\scripts\\start.ps1 -Tunnel</code> e informe a URL HTTPS gerada.</p>
+                    <label class="field-label" for="cfg-local-url">URL base local / túnel (opcional para Login Unificado)</label>
+                    <input id="cfg-local-url" class="text-input" type="url" value="${escapeHtml(f.localMediaPublicBaseUrl)}" placeholder="http://localhost:8000/media/files" />
+                    <p class="field-hint">No Login Unificado pode manter <code>localhost:8000</code>. Túnel HTTPS só é necessário para Instagram Login legado ou acesso externo.</p>
                   </div>
                 </div>
 
@@ -2356,6 +2384,18 @@
                 </div>
               `
               : `
+                ${
+                  isR2
+                    ? `<div class="panel-card" style="background:var(--stone);margin-bottom:14px;padding:12px 14px;">
+                        <div style="font-size:12.5px;line-height:1.55;">
+                          <strong>Cloudflare R2 (Opção 2 / Fallback CDN pública):</strong><br/>
+                          <strong>1.</strong> No painel da Cloudflare → <strong>R2 Object Storage</strong>, crie um bucket e ative a <strong>Public Development URL</strong> (<code>https://pub-xxxx.r2.dev</code>) ou domínio customizado.<br/>
+                          <strong>2.</strong> Em <strong>Manage R2 API Tokens</strong>, gere uma chave com permissão de <em>Object Read & Write</em> para o bucket.<br/>
+                          <strong>3.</strong> Preencha abaixo, clique em <strong>Testar conexão</strong> e depois em <strong>Salvar conexão</strong>.
+                        </div>
+                      </div>`
+                    : ""
+                }
                 <div class="form-grid-2">
                   ${
                     isR2
@@ -2535,10 +2575,20 @@
         const nextMode = btn.getAttribute("data-storage-mode");
         f.storageProvider = nextMode;
         f.storageTestResult = null;
-        if (nextMode === "r2" && !f.s3Region) f.s3Region = "auto";
-        if (nextMode === "r2" && f.r2AccountId && !f.s3EndpointUrl.includes("r2.cloudflarestorage.com")) {
-          f.s3EndpointUrl = `https://${f.r2AccountId}.r2.cloudflarestorage.com`;
+        if (nextMode === "r2") {
           f.s3Region = "auto";
+          if (f.s3EndpointUrl === "http://minio:9000" || f.s3EndpointUrl === "http://localhost:9000") {
+            f.s3EndpointUrl = "";
+          }
+          if (
+            f.s3PublicBaseUrl === "http://localhost:9000/postqueue-media" ||
+            f.s3PublicBaseUrl.startsWith("http://minio:9000")
+          ) {
+            f.s3PublicBaseUrl = "";
+          }
+          if (f.r2AccountId && !f.s3EndpointUrl.includes("r2.cloudflarestorage.com")) {
+            f.s3EndpointUrl = `https://${f.r2AccountId}.r2.cloudflarestorage.com`;
+          }
         }
         render();
       };

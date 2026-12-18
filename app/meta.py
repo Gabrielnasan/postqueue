@@ -1,7 +1,9 @@
 """Async client for the official Meta Instagram API with Instagram Login."""
 
-from collections.abc import Sequence
+import asyncio
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import urlencode
 
@@ -14,6 +16,8 @@ INSTAGRAM_OAUTH_TOKEN_URL = "https://api.instagram.com/oauth/access_token"
 INSTAGRAM_GRAPH_BASE_URL = "https://graph.instagram.com"
 FACEBOOK_OAUTH_DIALOG_BASE_URL = "https://www.facebook.com"
 FACEBOOK_GRAPH_BASE_URL = "https://graph.facebook.com"
+FACEBOOK_RUPLOAD_BASE_URL = "https://rupload.facebook.com"
+RESUMABLE_UPLOAD_CHUNK_SIZE = 1024 * 1024
 DEFAULT_UNIFIED_TOKEN_TTL_SECONDS = 60 * 24 * 3600
 INSTAGRAM_LOGIN_SCOPES: tuple[str, ...] = (
     "instagram_business_basic",
@@ -687,3 +691,111 @@ class MetaInstagramClient:
         if isinstance(permalink, str) and permalink.strip():
             return permalink.strip()
         return None
+
+    async def create_resumable_reel_container(
+        self,
+        ig_user_id: str,
+        access_token: str,
+        *,
+        caption: str = "",
+    ) -> tuple[str, str]:
+        """Initialize a Meta resumable Reels upload session and return (container_id, uri)."""
+        payload = await self._request_payload(
+            "POST",
+            f"{self.graph_base_url}/{self.api_version}/{ig_user_id}/media",
+            data={
+                "media_type": "REELS",
+                "upload_type": "resumable",
+                "caption": caption,
+                "access_token": access_token,
+            },
+            network_error_message="Failed to reach Meta resumable container endpoint",
+            api_error_fallback="Failed to initialize resumable Reels container",
+        )
+
+        container_id = payload.get("id")
+        if not isinstance(container_id, str) or not container_id.strip():
+            raise MetaAPIError("Meta API response missing resumable container id")
+        clean_id = container_id.strip()
+
+        raw_uri = payload.get("uri")
+        upload_uri = (
+            raw_uri.strip()
+            if isinstance(raw_uri, str) and raw_uri.strip()
+            else f"{FACEBOOK_RUPLOAD_BASE_URL}/ig-api-upload/{self.api_version}/{clean_id}"
+        )
+        return clean_id, upload_uri
+
+    async def upload_resumable_video_file(
+        self,
+        upload_uri: str,
+        access_token: str,
+        *,
+        file_path: Path,
+        upload_timeout_seconds: float = 300.0,
+    ) -> None:
+        """Stream a local video binary directly to Meta's rupload endpoint."""
+        if not file_path.is_file():
+            raise MetaAPIError("Local video file does not exist for resumable upload")
+        file_size = file_path.stat().st_size
+        if file_size <= 0:
+            raise MetaAPIError("Local video file is empty")
+
+        async def _iter_file_chunks() -> AsyncIterator[bytes]:
+            with file_path.open("rb") as handle:
+                while True:
+                    chunk = await asyncio.to_thread(handle.read, RESUMABLE_UPLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        headers = {
+            "Authorization": f"OAuth {access_token}",
+            "offset": "0",
+            "file_size": str(file_size),
+            "Content-Length": str(file_size),
+            "Content-Type": "application/octet-stream",
+        }
+        try:
+            async with httpx.AsyncClient(
+                timeout=upload_timeout_seconds,
+                transport=self._transport,
+            ) as http_client:
+                response = await http_client.post(
+                    upload_uri,
+                    headers=headers,
+                    content=_iter_file_chunks(),
+                )
+        except httpx.HTTPError as exc:
+            raise MetaAPIError("Failed to stream video binary to Meta rupload") from exc
+
+        if response.status_code >= 400:
+            raise _build_meta_api_error(response, "Failed to upload video binary to Meta rupload")
+
+        try:
+            parsed = response.json()
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict) and parsed.get("success") is False:
+            raise _build_meta_api_error(response, "Meta rupload rejected video binary")
+
+    async def create_and_upload_resumable_reel(
+        self,
+        ig_user_id: str,
+        access_token: str,
+        *,
+        file_path: Path,
+        caption: str = "",
+    ) -> str:
+        """Create a resumable Reels container and upload the local MP4/MOV file directly."""
+        container_id, upload_uri = await self.create_resumable_reel_container(
+            ig_user_id,
+            access_token,
+            caption=caption,
+        )
+        await self.upload_resumable_video_file(
+            upload_uri,
+            access_token,
+            file_path=file_path,
+        )
+        return container_id

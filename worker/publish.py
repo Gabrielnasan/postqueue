@@ -6,7 +6,9 @@ import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 import psycopg
@@ -37,6 +39,9 @@ DEFAULT_MAX_PUBLISH_RETRIES = 3
 BASE_RETRY_BACKOFF_SECONDS = 60
 
 CleanupStatus = Literal["skipped", "deleted", "archived", "failed"]
+_NON_PUBLIC_MEDIA_HOSTS: frozenset[str] = frozenset(
+    {"localhost", "127.0.0.1", "::1", "0.0.0.0", "api"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +401,48 @@ async def _poll_until_finished(
     )
 
 
+def _is_non_public_media_url(media_url: str) -> bool:
+    host = (urlsplit(media_url.strip()).hostname or "").lower()
+    if not host:
+        return True
+    return host in _NON_PUBLIC_MEDIA_HOSTS or host.endswith((".local", ".localhost"))
+
+
+def _resolve_local_media_file(
+    media_url: str,
+    settings: Settings,
+    media_storage: S3MediaStorage | LocalMediaStorage | None,
+) -> Path | None:
+    local_dir = settings.local_media_dir.strip()
+    if not local_dir:
+        return None
+    local_storage = (
+        media_storage
+        if isinstance(media_storage, LocalMediaStorage)
+        else LocalMediaStorage(
+            root_dir=local_dir,
+            public_base_url=(
+                settings.local_media_public_base_url or "http://localhost:8000/media/files"
+            ),
+        )
+    )
+    key = local_storage.extract_key_from_url(media_url)
+    if key is None and _is_non_public_media_url(media_url):
+        parsed_path = urlsplit(media_url.strip()).path
+        marker = "/media/files/"
+        if marker in parsed_path:
+            raw_key = unquote(parsed_path.split(marker, 1)[1]).lstrip("/")
+            if raw_key:
+                key = raw_key
+    if key is None:
+        return None
+    try:
+        resolved = local_storage.resolve_safe_path(key)
+    except InvalidMediaKeyError:
+        return None
+    return resolved if resolved.is_file() else None
+
+
 async def _publish_claimed_post(
     conn: psycopg.AsyncConnection[dict[str, Any]],
     *,
@@ -448,12 +495,49 @@ async def _publish_claimed_post(
                 quota_total=limit.quota_total,
             )
 
-        container_id = await client.create_reel_container(
-            ig_user_id,
-            access_token,
-            video_url=claimed["media_url"],
-            caption=claimed["caption"],
-        )
+        if _is_non_public_media_url(claimed["media_url"]):
+            if client.auth_mode != "unified_login":
+                return await _finalize_failure(
+                    conn,
+                    post_id=post_id,
+                    status_code="ERROR",
+                    container_id=None,
+                    error=(
+                        "URL local (localhost) não é acessível pela Meta no Instagram Login "
+                        "legado. Use Login Unificado (upload direto) ou configure Cloudflare R2."
+                    ),
+                    retryable=False,
+                    retry_attempt=retry_attempt,
+                    max_retries=max_retries,
+                )
+            local_file = _resolve_local_media_file(claimed["media_url"], settings, media_storage)
+            if local_file is None:
+                return await _finalize_failure(
+                    conn,
+                    post_id=post_id,
+                    status_code="ERROR",
+                    container_id=None,
+                    error=(
+                        "Arquivo de vídeo local não encontrado para envio direto à Meta; "
+                        "reenvie o vídeo ou configure Cloudflare R2."
+                    ),
+                    retryable=False,
+                    retry_attempt=retry_attempt,
+                    max_retries=max_retries,
+                )
+            container_id = await client.create_and_upload_resumable_reel(
+                ig_user_id,
+                access_token,
+                file_path=local_file,
+                caption=claimed["caption"],
+            )
+        else:
+            container_id = await client.create_reel_container(
+                ig_user_id,
+                access_token,
+                video_url=claimed["media_url"],
+                caption=claimed["caption"],
+            )
         async with conn.transaction():
             await record_publish_attempt(
                 conn,

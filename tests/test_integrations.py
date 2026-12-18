@@ -947,3 +947,57 @@ async def test_refresh_unified_login_token_uses_fb_exchange_token() -> None:
     )
     assert summary == {"checked": 1, "refreshed": 1, "failed": 0}
     assert decrypt_token(conn.accounts[0]["access_token_enc"], enc_key) == "EAA_REFRESHED_TOKEN"
+
+
+def test_r2_storage_test_requires_https_public_url_and_defaults_region_auto(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = _RuntimeSettingsConn()
+    pool = _RuntimePool(conn)
+    monkeypatch.setattr(main_module, "create_pool", lambda _url: pool)
+
+    settings = Settings(
+        app_env="test",
+        auto_migrate=False,
+        database_url="postgresql://postqueue:test@localhost:5432/postqueue",
+        token_encryption_key=generate_encryption_key(),
+    )
+    application = create_app(settings)
+    application.dependency_overrides[get_db_conn] = lambda: conn
+
+    monkeypatch.setattr(integrations_module, "probe_s3_bucket", lambda **_kwargs: None)
+
+    with TestClient(application) as client:
+        bad_resp = client.post(
+            "/integrations/storage/test",
+            json={
+                "storage_backend": "s3",
+                "storage_provider": "r2",
+                "s3_endpoint_url": "https://acct123.r2.cloudflarestorage.com",
+                "s3_public_base_url": "http://localhost:9000/postqueue-media",
+                "s3_bucket": "postqueue-media",
+                "s3_access_key_id": "r2_key_123",
+                "s3_secret_access_key": "r2_secret_123",
+            },
+        )
+        assert bad_resp.status_code == 200
+        assert bad_resp.json()["ok"] is False
+        assert "HTTPS" in bad_resp.json()["message"]
+
+        ok_resp = client.post(
+            "/integrations/storage/test",
+            json={
+                "storage_backend": "s3",
+                "storage_provider": "r2",
+                "s3_endpoint_url": "https://acct123.r2.cloudflarestorage.com",
+                "s3_public_base_url": "https://pub-demo123.r2.dev",
+                "s3_bucket": "postqueue-media",
+                "s3_region": "",
+                "s3_access_key_id": "r2_key_123",
+                "s3_secret_access_key": "r2_secret_123",
+            },
+        )
+        assert ok_resp.status_code == 200
+        body = ok_resp.json()
+        assert body["ok"] is True
+        assert body["details"]["region"] == "auto"
