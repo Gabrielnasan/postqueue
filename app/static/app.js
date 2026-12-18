@@ -470,6 +470,34 @@
     setTimeout(() => el.remove(), 4200);
   }
 
+  function formatApiErrorDetail(detail, fallbackStatus) {
+    if (Array.isArray(detail)) {
+      const formatted = detail.map((item) => {
+        if (!item || typeof item !== "object") return String(item || "");
+        const loc = Array.isArray(item.loc) ? item.loc[item.loc.length - 1] : "";
+        const msg = String(item.msg || "");
+        if (loc === "media_url" && /http or https|valid host/i.test(msg)) {
+          return "A URL do vídeo precisa começar com http:// ou https:// (ou faça upload do arquivo MP4/MOV).";
+        }
+        if (loc === "scheduled_at" && /future/i.test(msg)) {
+          return "A data e hora de agendamento precisam estar no futuro.";
+        }
+        if (loc === "caption" && /2200/i.test(msg)) {
+          return "A legenda ultrapassa o limite de 2.200 caracteres.";
+        }
+        return loc ? `${loc}: ${msg}` : msg;
+      }).filter(Boolean);
+      if (formatted.length) return formatted.join(" ");
+    }
+    if (typeof detail === "string" && detail.trim()) {
+      return detail;
+    }
+    if (detail && typeof detail === "object") {
+      return JSON.stringify(detail);
+    }
+    return `Erro HTTP ${fallbackStatus}`;
+  }
+
   async function apiRequest(url, options = {}) {
     const resp = await fetch(url, {
       headers: { "Content-Type": "application/json", ...(options.headers || {}) },
@@ -483,8 +511,8 @@
       data = { detail: text };
     }
     if (!resp.ok) {
-      const detail = (data && (data.detail || data.message)) || `HTTP ${resp.status}`;
-      throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+      const rawDetail = data && (data.detail ?? data.message);
+      throw new Error(formatApiErrorDetail(rawDetail, resp.status));
     }
     return { data, headers: resp.headers };
   }
@@ -1090,14 +1118,35 @@
       return { ok: false, message: "Legenda excede o limite oficial de 2.200 caracteres." };
     }
     if (c.mode === "single") {
-      if (!c.mediaUrl.trim()) {
+      const url = c.mediaUrl.trim();
+      if (!url) {
         return { ok: false, message: "Faça upload de um MP4/MOV ou informe a URL pública." };
       }
-      if (/drive\.google\.com|dropbox\.com|wetransfer\.com|we\.tl/i.test(c.mediaUrl)) {
+      if (!/^https?:\/\/\S+/i.test(url)) {
+        return {
+          ok: false,
+          message: "Informe uma URL pública válida começando com http:// ou https:// (ou faça upload de um MP4/MOV).",
+        };
+      }
+      if (/drive\.google\.com|dropbox\.com|wetransfer\.com|we\.tl/i.test(url)) {
         return { ok: false, message: "Links do Drive, Dropbox ou WeTransfer não funcionam na API da Meta." };
       }
     }
+    if (!c.publishNow) {
+      const scheduledDt = new Date(`${c.date}T${c.time}:00`);
+      if (Number.isNaN(scheduledDt.getTime()) || scheduledDt.getTime() <= Date.now()) {
+        return { ok: false, message: "Escolha uma data e hora no futuro para o agendamento." };
+      }
+    }
     return { ok: true, message: "Formato compatível com o Instagram Reels" };
+  }
+
+  function refreshComposerValidationBanner() {
+    const box = document.querySelector(".validation-note");
+    if (!box) return;
+    const v = validateComposerLive();
+    box.className = `validation-note${v.ok ? "" : " invalid"}`;
+    box.innerHTML = `<span>${v.ok ? "✓" : "!"}</span><span>${escapeHtml(v.message)}</span>`;
   }
 
   function formatCaptionPreviewHtml(text) {
@@ -1336,6 +1385,7 @@
       mediaUrlInput.oninput = (e) => {
         state.composer.mediaUrl = e.target.value;
         state.composer.previewObjectUrl = "";
+        refreshComposerValidationBanner();
       };
     }
 
@@ -1381,6 +1431,7 @@
       if (prev) {
         prev.innerHTML = `<strong>${escapeHtml(activeAcc.username)}</strong> <span>${formatCaptionPreviewHtml(state.composer.caption)}</span>`;
       }
+      refreshComposerValidationBanner();
     };
 
     document.getElementById("insert-hashtag-btn").onclick = () => {
@@ -1391,9 +1442,11 @@
 
     document.getElementById("schedule-date-input").onchange = (e) => {
       state.composer.date = e.target.value;
+      refreshComposerValidationBanner();
     };
     document.getElementById("schedule-time-input").onchange = (e) => {
       state.composer.time = e.target.value;
+      refreshComposerValidationBanner();
     };
     const nowToggle = document.getElementById("publish-now-toggle");
     if (nowToggle) {
@@ -1418,7 +1471,9 @@
       const resp = await fetch("/media/upload", { method: "POST", body: form });
       const data = await resp.json();
       if (!resp.ok) {
-        throw new Error(data.detail || `Erro HTTP ${resp.status}`);
+        const msg = formatApiErrorDetail(data.detail || data.message, resp.status);
+        const hint = resp.status === 502 ? " Confira o modo de armazenamento em Configurações." : "";
+        throw new Error(`${msg}${hint}`);
       }
       state.composer.mediaUrl = data.media_url;
       showToast("Vídeo enviado com sucesso.");
@@ -1448,8 +1503,9 @@
 
   async function submitComposer() {
     const c = state.composer;
-    if (!c.accountId) {
-      showToast("Selecione uma conta conectada.", true);
+    const validation = validateComposerLive();
+    if (!validation.ok) {
+      showToast(validation.message, true);
       return;
     }
 
@@ -1481,6 +1537,11 @@
           .filter(Boolean);
         if (!urls.length) {
           showToast("Informe ao menos uma URL pública no lote.", true);
+          return;
+        }
+        const invalidUrl = urls.find((u) => !/^https?:\/\/\S+/i.test(u));
+        if (invalidUrl) {
+          showToast("Todas as URLs do lote precisam começar com http:// ou https://.", true);
           return;
         }
         const res = await apiJson("/posts/batch", {
