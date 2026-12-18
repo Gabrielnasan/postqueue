@@ -1056,3 +1056,82 @@ def test_celery_logger_attaches_redaction_and_silences_httpx() -> None:
         assert logging.getLogger("httpx").level == logging.WARNING
     finally:
         custom_logger.removeHandler(handler)
+
+
+@pytest.mark.asyncio
+async def test_rupload_debug_info_error_is_surfaced_clearly(tmp_path: Path) -> None:
+    rel_key = "reels/2026/12/18/debug_err.mp4"
+    video_path = tmp_path / rel_key
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    video_path.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41" + (b"Z" * 256))
+
+    settings = _worker_settings(max_poll_attempts=1).model_copy(
+        update={
+            "meta_auth_mode": "unified_login",
+            "storage_backend": "local",
+            "local_media_dir": str(tmp_path),
+            "local_media_public_base_url": "http://localhost:8000/media/files",
+        }
+    )
+    account, post = _seed_account_and_post(
+        settings,
+        plaintext_token="EAA_unified_secret_12345",
+    )
+    account["auth_mode"] = "unified_login"
+    post["media_url"] = f"http://localhost:8000/media/files/{rel_key}"
+    fake_conn = _FakePublishConn(accounts=[account], posts=[post])
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.url.host == "graph.facebook.com" and path.endswith("/content_publishing_limit"):
+            return httpx.Response(
+                200,
+                json={"data": [{"quota_usage": 0, "config": {"quota_total": 100}}]},
+            )
+        if request.url.host == "graph.facebook.com" and path.endswith("/media"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cnt_dbg_1",
+                    "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/cnt_dbg_1",
+                },
+            )
+        if request.url.host == "rupload.facebook.com" and path == "/ig-api-upload/v22.0/cnt_dbg_1":
+            await request.aread()
+            return httpx.Response(
+                400,
+                json={
+                    "debug_info": {
+                        "retriable": False,
+                        "type": "ProcessingFailedError",
+                        "message": "Request processing failed",
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    client = MetaInstagramClient(
+        app_id=settings.meta_app_id,
+        app_secret=settings.meta_app_secret.get_secret_value(),
+        redirect_uri=settings.meta_redirect_uri,
+        auth_mode="unified_login",
+        config_id="cfg_test_resumable",
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await publish_post_async(
+        post_id=post["id"],
+        settings=settings,
+        meta_client=client,
+        conn=fake_conn,  # type: ignore[arg-type]
+        retry_attempt=3,
+        max_retries=3,
+        media_storage=LocalMediaStorage(
+            root_dir=tmp_path,
+            public_base_url="http://localhost:8000/media/files",
+        ),
+    )
+
+    assert result.status == "failed"
+    assert result.error is not None
+    assert "ProcessingFailedError: Request processing failed" in result.error

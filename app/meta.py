@@ -160,10 +160,21 @@ def _build_meta_api_error(response: httpx.Response, fallback: str) -> MetaAPIErr
 
     if isinstance(payload, dict):
         nested = payload.get("error")
+        debug_info = payload.get("debug_info")
         if isinstance(nested, dict):
             raw_message = nested.get("message")
             raw_type = nested.get("type")
             raw_code = nested.get("code")
+        elif isinstance(debug_info, dict):
+            raw_type = debug_info.get("type")
+            raw_msg = debug_info.get("message")
+            clean_type = raw_type.strip() if isinstance(raw_type, str) and raw_type.strip() else ""
+            clean_msg = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else ""
+            if clean_type and clean_msg:
+                raw_message = f"{clean_type}: {clean_msg}"
+            else:
+                raw_message = clean_type or clean_msg or None
+            raw_code = debug_info.get("code")
         else:
             raw_message = payload.get("error_message") or payload.get("message")
             raw_type = payload.get("error_type")
@@ -173,8 +184,15 @@ def _build_meta_api_error(response: httpx.Response, fallback: str) -> MetaAPIErr
             message = raw_message.strip()
         if isinstance(raw_type, str) and raw_type.strip():
             error_type = raw_type.strip()
-        if isinstance(raw_code, int):
+        if isinstance(raw_code, int) and not isinstance(raw_code, bool):
             error_code = raw_code
+
+    if message == fallback:
+        snippet = response.text.strip().replace("\n", " ")[:240]
+        if snippet:
+            message = f"{fallback} (HTTP {response.status_code}: {snippet})"
+        else:
+            message = f"{fallback} (HTTP {response.status_code})"
 
     return MetaAPIError(
         message,
