@@ -30,7 +30,7 @@ def test_compose_files_define_core_services_media_mounts_and_distroless_tunnel()
 
     assert "ghcr.io/gabrielnasan/postqueue:latest" in release_compose
     assert "build:" not in release_compose
-    assert "STORAGE_BACKEND: ${STORAGE_BACKEND:-local}" in release_compose
+    assert "STORAGE_BACKEND: ${STORAGE_BACKEND:-s3}" in release_compose
 
     # Ensure cloudflared never relies on /bin/sh since the upstream image is distroless.
     cloudflared_section = release_compose.split("cloudflared:", 1)[1]

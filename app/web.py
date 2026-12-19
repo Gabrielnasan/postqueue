@@ -179,6 +179,12 @@ async def get_system_status(
         and is_configured_value(effective_settings.token_encryption_key.get_secret_value())
         and (is_configured_value(effective_settings.meta_config_id) if needs_config_id else True)
     )
+    meta_ready = meta_configured or accounts_count > 0
+    meta_detail = (
+        "Respondendo"
+        if meta_configured
+        else ("Conta conectada (token)" if accounts_count > 0 else "Credenciais pendentes")
+    )
 
     services = [
         ServiceHealthItem(
@@ -206,8 +212,8 @@ async def get_system_status(
             id="meta",
             name="Integração com a Meta",
             technology="Graph API",
-            status="operational" if meta_configured else "degraded",
-            detail="Respondendo" if meta_configured else "Credenciais pendentes",
+            status="operational" if meta_ready else "degraded",
+            detail=meta_detail,
         ),
     ]
 

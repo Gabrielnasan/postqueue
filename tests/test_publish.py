@@ -5,6 +5,7 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
 from uuid import UUID, uuid4
@@ -15,9 +16,11 @@ import pytest
 
 from app.config import Settings
 from app.db import apply_migrations_async
+from app.logging import SecretRedactingFilter
 from app.meta import MetaInstagramClient
 from app.security import encrypt_token, generate_encryption_key
-from worker.celery_app import celery_app
+from app.storage import LocalMediaStorage
+from worker.celery_app import attach_secret_redaction_to_logger, celery_app
 from worker.publish import publish_post_async, sweep_due_posts_async
 
 
@@ -108,6 +111,7 @@ class _FakePublishConn:
                     "status": post["status"],
                     "published_media_id": post["published_media_id"],
                     "ig_user_id": account["ig_user_id"],
+                    "auth_mode": account.get("auth_mode", "instagram_login"),
                     "access_token_enc": account["access_token_enc"],
                     "token_expires_at": account["token_expires_at"],
                 }
@@ -911,3 +915,223 @@ async def test_worker_publish_claim_idempotency_and_attempts_with_postgres() -> 
             ]
         finally:
             await conn.execute("DELETE FROM accounts WHERE id = %s", (account_id,))
+
+
+@pytest.mark.asyncio
+async def test_unified_login_local_url_uses_resumable_upload(tmp_path: Path) -> None:
+    rel_key = "reels/2026/12/18/demo_reel.mp4"
+    video_path = tmp_path / rel_key
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    video_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41" + (b"X" * 1024)
+    video_path.write_bytes(video_bytes)
+
+    settings = _worker_settings().model_copy(
+        update={
+            "meta_auth_mode": "unified_login",
+            "storage_backend": "local",
+            "local_media_dir": str(tmp_path),
+            "local_media_public_base_url": "http://localhost:8000/media/files",
+        }
+    )
+    account, post = _seed_account_and_post(
+        settings,
+        plaintext_token="EAA_unified_secret_12345",
+    )
+    account["auth_mode"] = "unified_login"
+    post["media_url"] = f"http://localhost:8000/media/files/{rel_key}"
+    fake_conn = _FakePublishConn(accounts=[account], posts=[post])
+
+    uploaded_payloads: list[bytes] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.url.host == "graph.facebook.com" and path.endswith("/content_publishing_limit"):
+            return httpx.Response(
+                200,
+                json={"data": [{"quota_usage": 1, "config": {"quota_total": 100}}]},
+            )
+        if request.url.host == "graph.facebook.com" and path.endswith("/media"):
+            form = parse_qs((await request.aread()).decode("utf-8"))
+            assert form["media_type"] == ["REELS"]
+            assert form["upload_type"] == ["resumable"]
+            assert "video_url" not in form
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cnt_resumable_1",
+                    "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/cnt_resumable_1",
+                },
+            )
+        if (
+            request.url.host == "rupload.facebook.com"
+            and path == "/ig-api-upload/v22.0/cnt_resumable_1"
+        ):
+            assert request.headers.get("authorization") == "OAuth EAA_unified_secret_12345"
+            assert request.headers.get("offset") == "0"
+            assert request.headers.get("file_size") == str(len(video_bytes))
+            body = await request.aread()
+            uploaded_payloads.append(body)
+            return httpx.Response(200, json={"success": True})
+        if request.url.host == "graph.facebook.com" and path.endswith("/cnt_resumable_1"):
+            return httpx.Response(200, json={"status_code": "FINISHED"})
+        if request.url.host == "graph.facebook.com" and path.endswith("/media_publish"):
+            return httpx.Response(200, json={"id": "ig_pub_resumable_1"})
+        if request.url.host == "graph.facebook.com" and path.endswith("/ig_pub_resumable_1"):
+            return httpx.Response(
+                200,
+                json={"permalink": "https://www.instagram.com/reel/Resumable1/"},
+            )
+        return httpx.Response(404)
+
+    client = MetaInstagramClient(
+        app_id=settings.meta_app_id,
+        app_secret=settings.meta_app_secret.get_secret_value(),
+        redirect_uri=settings.meta_redirect_uri,
+        auth_mode="unified_login",
+        config_id="cfg_test_resumable",
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await publish_post_async(
+        post_id=post["id"],
+        settings=settings,
+        meta_client=client,
+        conn=fake_conn,  # type: ignore[arg-type]
+        media_storage=LocalMediaStorage(
+            root_dir=tmp_path,
+            public_base_url="http://localhost:8000/media/files",
+        ),
+    )
+
+    assert result.status == "published"
+    assert result.published_media_id == "ig_pub_resumable_1"
+    assert result.permalink == "https://www.instagram.com/reel/Resumable1/"
+    assert uploaded_payloads == [video_bytes]
+
+
+@pytest.mark.asyncio
+async def test_legacy_instagram_login_rejects_localhost_url_with_clear_error() -> None:
+    settings = _worker_settings().model_copy(update={"storage_backend": "local"})
+    account, post = _seed_account_and_post(settings)
+    account["auth_mode"] = "instagram_login"
+    post["media_url"] = "http://localhost:8000/media/files/reels/2026/12/18/demo.mp4"
+    fake_conn = _FakePublishConn(accounts=[account], posts=[post])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/content_publishing_limit"):
+            return httpx.Response(
+                200,
+                json={"data": [{"quota_usage": 0, "config": {"quota_total": 50}}]},
+            )
+        raise AssertionError(f"Unexpected Meta call for localhost legacy post: {request.url}")
+
+    client = MetaInstagramClient(
+        app_id=settings.meta_app_id,
+        app_secret=settings.meta_app_secret.get_secret_value(),
+        redirect_uri=settings.meta_redirect_uri,
+        auth_mode="instagram_login",
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await publish_post_async(
+        post_id=post["id"],
+        settings=settings,
+        meta_client=client,
+        conn=fake_conn,  # type: ignore[arg-type]
+    )
+
+    assert result.status == "failed"
+    assert result.error is not None
+    assert "Login Unificado" in result.error
+    assert "Cloudflare R2" in result.error
+
+
+def test_celery_logger_attaches_redaction_and_silences_httpx() -> None:
+    custom_logger = logging.getLogger("postqueue.test.celery_signal")
+    handler = logging.StreamHandler()
+    custom_logger.addHandler(handler)
+    try:
+        attach_secret_redaction_to_logger(custom_logger)
+        assert any(isinstance(flt, SecretRedactingFilter) for flt in handler.filters)
+        assert logging.getLogger("httpx").level == logging.WARNING
+    finally:
+        custom_logger.removeHandler(handler)
+
+
+@pytest.mark.asyncio
+async def test_rupload_debug_info_error_is_surfaced_clearly(tmp_path: Path) -> None:
+    rel_key = "reels/2026/12/18/debug_err.mp4"
+    video_path = tmp_path / rel_key
+    video_path.parent.mkdir(parents=True, exist_ok=True)
+    video_path.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2mp41" + (b"Z" * 256))
+
+    settings = _worker_settings(max_poll_attempts=1).model_copy(
+        update={
+            "meta_auth_mode": "unified_login",
+            "storage_backend": "local",
+            "local_media_dir": str(tmp_path),
+            "local_media_public_base_url": "http://localhost:8000/media/files",
+        }
+    )
+    account, post = _seed_account_and_post(
+        settings,
+        plaintext_token="EAA_unified_secret_12345",
+    )
+    account["auth_mode"] = "unified_login"
+    post["media_url"] = f"http://localhost:8000/media/files/{rel_key}"
+    fake_conn = _FakePublishConn(accounts=[account], posts=[post])
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.url.host == "graph.facebook.com" and path.endswith("/content_publishing_limit"):
+            return httpx.Response(
+                200,
+                json={"data": [{"quota_usage": 0, "config": {"quota_total": 100}}]},
+            )
+        if request.url.host == "graph.facebook.com" and path.endswith("/media"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cnt_dbg_1",
+                    "uri": "https://rupload.facebook.com/ig-api-upload/v22.0/cnt_dbg_1",
+                },
+            )
+        if request.url.host == "rupload.facebook.com" and path == "/ig-api-upload/v22.0/cnt_dbg_1":
+            await request.aread()
+            return httpx.Response(
+                400,
+                json={
+                    "debug_info": {
+                        "retriable": False,
+                        "type": "ProcessingFailedError",
+                        "message": "Request processing failed",
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    client = MetaInstagramClient(
+        app_id=settings.meta_app_id,
+        app_secret=settings.meta_app_secret.get_secret_value(),
+        redirect_uri=settings.meta_redirect_uri,
+        auth_mode="unified_login",
+        config_id="cfg_test_resumable",
+        transport=httpx.MockTransport(handler),
+    )
+
+    result = await publish_post_async(
+        post_id=post["id"],
+        settings=settings,
+        meta_client=client,
+        conn=fake_conn,  # type: ignore[arg-type]
+        retry_attempt=3,
+        max_retries=3,
+        media_storage=LocalMediaStorage(
+            root_dir=tmp_path,
+            public_base_url="http://localhost:8000/media/files",
+        ),
+    )
+
+    assert result.status == "failed"
+    assert result.error is not None
+    assert "ProcessingFailedError: Request processing failed" in result.error

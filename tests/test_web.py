@@ -215,3 +215,40 @@ async def test_fetch_database_snapshot_aggregates_counts() -> None:
         cancelled=0,
         total=14,
     )
+
+
+def test_system_status_operational_when_account_connected_via_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_key = generate_encryption_key()
+    settings = Settings(
+        app_env="development",
+        auto_migrate=False,
+        database_url="postgresql://postqueue:test_pwd@postgres:5432/postqueue",
+        redis_url="redis://redis:6379/0",
+        token_encryption_key=secret_key,
+        meta_app_id="",
+        meta_app_secret="",
+        storage_backend="local",
+    )
+
+    async def fake_snapshot(_pool: object) -> tuple[bool, QueueCounts, int]:
+        return True, QueueCounts(scheduled=1, total=1), 1
+
+    async def fake_redis(_url: str) -> bool:
+        return True
+
+    monkeypatch.setattr(main_module, "create_pool", lambda _url: _DummyPool())
+    monkeypatch.setattr(web_module, "fetch_database_snapshot", fake_snapshot)
+    monkeypatch.setattr(web_module, "check_redis_health", fake_redis)
+
+    application = create_app(settings)
+    with TestClient(application) as client:
+        resp = client.get("/system/status")
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["overall_status"] == "operational"
+    by_id = {svc["id"]: svc for svc in data["services"]}
+    assert by_id["meta"]["status"] == "operational"
+    assert "Conta conectada" in by_id["meta"]["detail"]
