@@ -44,6 +44,7 @@ class IntegrationConfigResponse(BaseModel):
 
     storage_backend: StorageBackend
     storage_provider: StorageProvider
+    storage_configured: bool = False
     local_media_dir: str
     local_media_public_base_url: str
     media_cleanup_policy: CleanupPolicy
@@ -191,6 +192,16 @@ def _build_config_response(
     has_enc_key = is_configured_value(effective.token_encryption_key.get_secret_value())
     s3_access_key = clean_configured_value(effective.s3_access_key_id)
     has_s3_secret = is_configured_value(effective.s3_secret_access_key.get_secret_value())
+    storage_configured = (
+        bool(effective.local_media_dir.strip() and effective.local_media_public_base_url.strip())
+        if effective.storage_backend == "local"
+        else bool(
+            effective.s3_bucket.strip()
+            and effective.s3_public_base_url.strip()
+            and s3_access_key
+            and has_s3_secret
+        )
+    )
     needs_config_id = effective.meta_auth_mode == "unified_login"
     meta_configured = bool(
         meta_app_id
@@ -202,6 +213,7 @@ def _build_config_response(
     return IntegrationConfigResponse(
         storage_backend=effective.storage_backend,
         storage_provider=provider,
+        storage_configured=storage_configured,
         local_media_dir=effective.local_media_dir,
         local_media_public_base_url=effective.local_media_public_base_url,
         media_cleanup_policy=effective.media_cleanup_policy,

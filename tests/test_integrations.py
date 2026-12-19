@@ -255,6 +255,7 @@ def test_get_and_put_integrations_config_never_returns_plaintext_secrets(
         init_json = initial.json()
         assert init_json["meta_app_id"] == ""
         assert init_json["s3_access_key_id"] == ""
+        assert init_json["storage_configured"] is False
         assert init_json["meta_configured"] is False
         assert init_json["has_meta_app_secret"] is False
 
@@ -277,6 +278,7 @@ def test_get_and_put_integrations_config_never_returns_plaintext_secrets(
         upd_json = updated.json()
         assert upd_json["storage_backend"] == "s3"
         assert upd_json["storage_provider"] == "r2"
+        assert upd_json["storage_configured"] is True
         assert upd_json["s3_bucket"] == "reels-bucket"
         assert upd_json["has_s3_secret_access_key"] is True
         assert upd_json["meta_app_id"] == "99887766"

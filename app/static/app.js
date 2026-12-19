@@ -72,7 +72,8 @@
     systemStatus: null,
     integrationConfig: null,
     integrationForm: {
-      storageProvider: "local",
+      storageProvider: "r2",
+      storageConfigured: false,
       localMediaDir: "./media",
       localMediaPublicBaseUrl: "http://localhost:8000/media/files",
       mediaCleanupPolicy: "none",
@@ -80,7 +81,7 @@
       s3EndpointUrl: "",
       s3PublicBaseUrl: "",
       s3Bucket: "",
-      s3Region: "us-east-1",
+      s3Region: "auto",
       s3AccessKeyId: "",
       s3SecretAccessKey: "",
       metaAppId: "",
@@ -527,18 +528,24 @@
     const f = state.integrationForm;
     const endpoint = cfg.s3_endpoint_url || "";
     const r2Match = endpoint.match(/^https?:\/\/([a-z0-9-]+)\.r2\.cloudflarestorage\.com/i);
-    f.storageProvider =
-      cfg.storage_provider ||
-      (cfg.storage_backend === "local" ? "local" : r2Match ? "r2" : "s3");
+    const rawProvider = cfg.storage_provider || (r2Match ? "r2" : "r2");
+    f.storageProvider = rawProvider === "local" ? "r2" : rawProvider === "minio" ? "s3" : rawProvider;
+    f.storageConfigured = Boolean(cfg.storage_configured);
     f.localMediaDir = cfg.local_media_dir || "./media";
     f.localMediaPublicBaseUrl =
       cfg.local_media_public_base_url || `${window.location.origin}/media/files`;
     f.mediaCleanupPolicy = cfg.media_cleanup_policy || "none";
     f.r2AccountId = r2Match ? r2Match[1] : f.r2AccountId;
-    f.s3EndpointUrl = endpoint;
-    f.s3PublicBaseUrl = cfg.s3_public_base_url || "";
+    const isStaleMinioEndpoint =
+      endpoint === "http://minio:9000" || endpoint === "http://localhost:9000";
+    const rawPublic = cfg.s3_public_base_url || "";
+    const isStaleMinioPublic =
+      rawPublic === "http://localhost:9000/postqueue-media" ||
+      rawPublic.startsWith("http://minio:9000");
+    f.s3EndpointUrl = f.storageProvider === "r2" && isStaleMinioEndpoint ? "" : endpoint;
+    f.s3PublicBaseUrl = f.storageProvider === "r2" && isStaleMinioPublic ? "" : rawPublic;
     f.s3Bucket = cfg.s3_bucket || "";
-    f.s3Region = cfg.s3_region || "us-east-1";
+    f.s3Region = f.storageProvider === "r2" ? "auto" : cfg.s3_region || "us-east-1";
     f.s3AccessKeyId = cfg.s3_access_key_id || "";
     f.s3SecretAccessKey = "";
     f.metaAppId = cfg.meta_app_id || "";
@@ -1198,15 +1205,24 @@
 
           <div class="step-block">
             <h2 class="step-heading"><span class="step-num">02</span><span>Formato e mídia</span></h2>
-            <div class="format-tabs">
+            <div class="format-tabs" style="grid-template-columns:1fr 1fr;">
               <button type="button" class="format-tab${c.mode === "single" ? " active" : ""}" data-comp-mode="single">Reel</button>
               <button type="button" class="format-tab${c.mode === "batch" ? " active" : ""}" data-comp-mode="batch">Lote (URLs)</button>
-              <button type="button" class="format-tab${c.mode === "folder" ? " active" : ""}" data-comp-mode="folder">Pasta local</button>
             </div>
 
             ${
               c.mode === "single"
                 ? `
+                  ${
+                    !state.integrationForm.storageConfigured
+                      ? `<div class="panel-card" style="background:var(--stone);margin-bottom:12px;padding:12px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+                          <div style="font-size:12.5px;line-height:1.5;">
+                            Configure o <strong>Cloudflare R2</strong> (grátis até 10 GB/mês) ou S3-compatível em Configurações para enviar vídeos do seu computador com URL pública HTTPS.
+                          </div>
+                          <button type="button" class="btn btn-primary btn-sm" id="composer-setup-r2-btn">Configurar Cloudflare R2 →</button>
+                        </div>`
+                      : ""
+                  }
                   <div class="media-dropzone-row">
                     <div class="media-slot-preview">
                       <img class="post-thumb-art" src="${renderThumbSvgDataUrl("composer", c.caption || "Reel")}" alt="" />
@@ -1215,7 +1231,7 @@
                     <label class="upload-dropzone" id="media-dropzone">
                       <input type="file" id="media-file-input" class="hidden" accept=".mp4,.mov,video/mp4,video/quicktime" />
                       <strong>${c.uploading ? "Enviando vídeo..." : "+ Adicionar mídia (MP4 / MOV)"}</strong>
-                      <span style="font-size:12px;">Upload direto para o armazenamento configurado (até ${state.systemStatus?.max_upload_mb || 300} MB)</span>
+                      <span style="font-size:12px;">Upload direto para o bucket público configurado (até ${state.systemStatus?.max_upload_mb || 300} MB)</span>
                     </label>
                   </div>
                   <input
@@ -1223,25 +1239,21 @@
                     class="text-input"
                     style="width:100%;"
                     type="url"
-                    placeholder="https://cdn.exemplo.com/cortes/reel-01.mp4"
+                    placeholder="https://pub-xxxx.r2.dev/reels/video-01.mp4"
                     value="${escapeHtml(c.mediaUrl)}"
                   />
                   <div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);">
                     <span>
                       Entrega ativa:
                       <strong>${
-                        state.integrationForm.storageProvider === "r2"
-                          ? "Cloudflare R2 (URL pública HTTPS)"
-                          : state.integrationForm.storageProvider === "local"
-                            ? /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(
-                                c.mediaUrl || state.integrationForm.localMediaPublicBaseUrl || "",
-                              )
-                              ? "Envio direto à Meta (rupload — Login Unificado)"
-                              : "Pasta local + URL pública HTTPS"
-                            : "S3 / MinIO"
+                        !state.integrationForm.storageConfigured
+                          ? "Armazenamento pendente (configure R2 / S3)"
+                          : state.integrationForm.storageProvider === "r2"
+                            ? "Cloudflare R2 (URL pública HTTPS)"
+                            : "S3-compatível (URL pública HTTPS)"
                       }</strong>
                     </span>
-                    <button type="button" class="section-link" id="composer-go-settings">Alternar Pasta local / Cloudflare R2 →</button>
+                    <button type="button" class="section-link" id="composer-go-settings">Configurar R2 / S3 →</button>
                   </div>
                 `
                 : c.mode === "batch"
@@ -1409,6 +1421,10 @@
     const compGoSettings = document.getElementById("composer-go-settings");
     if (compGoSettings) {
       compGoSettings.onclick = () => navigate("settings");
+    }
+    const compSetupR2 = document.getElementById("composer-setup-r2-btn");
+    if (compSetupR2) {
+      compSetupR2.onclick = () => navigate("settings");
     }
 
     const batchUrlsInput = document.getElementById("batch-urls-input");
@@ -1882,7 +1898,7 @@
         <div class="onboarding-card">
           <div class="onboarding-top"><span>03</span><span>↗</span></div>
           <h3 class="onboarding-title">Programe o primeiro post</h3>
-          <p class="onboarding-desc">Volte ao editor e escolha a conta conectada como destino do próximo Reel ou lote da pasta local.</p>
+          <p class="onboarding-desc">Volte ao editor e escolha a conta conectada como destino do próximo Reel ou lote de URLs.</p>
         </div>
       </div>
     `;
@@ -2107,68 +2123,48 @@
   }
 
   function renderLibrary(root) {
-    const cfg = state.integrationConfig;
-    const provider =
-      cfg?.storage_provider ||
-      (state.systemStatus?.storage_backend === "local" ? "local" : "s3");
-    const backend = cfg?.storage_backend || state.systemStatus?.storage_backend || "s3";
-    const providerLabels = {
-      local: "Pasta local",
-      r2: "Cloudflare R2",
-      s3: "Amazon S3",
-      minio: "MinIO / S3",
-    };
+    const f = state.integrationForm;
+    const isR2 = f.storageProvider === "r2";
+    const providerLabel = isR2 ? "Cloudflare R2" : "S3-compatível";
 
     root.innerHTML = `
       <div class="toolbar-row">
         <div class="toolbar-group">
-          <span class="pill pill-active"><span class="pill-dot"></span>${escapeHtml(providerLabels[provider] || backend)}</span>
-          <button type="button" class="btn btn-secondary btn-sm" id="lib-switch-mode">Trocar modo de conexão →</button>
+          <span class="pill ${f.storageConfigured ? "pill-active" : "pill-degraded"}">
+            <span class="pill-dot"></span>${f.storageConfigured ? `${providerLabel} ativo` : `${providerLabel} pendente`}
+          </span>
+          <button type="button" class="btn btn-secondary btn-sm" id="lib-switch-mode">${f.storageConfigured ? "Configurar bucket →" : "Configurar Cloudflare R2 →"}</button>
         </div>
         <div class="toolbar-group">
           <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
             <input type="file" id="lib-folder-import" class="hidden" webkitdirectory directory multiple />
-            ${state.integrationForm.importingFolder ? "Importando pasta..." : "Importar pasta do PC"}
+            ${f.importingFolder ? "Enviando para o bucket..." : "Importar pasta do PC"}
           </label>
           <label class="btn btn-primary btn-sm" style="cursor:pointer;">
             <input type="file" id="lib-upload-input" class="hidden" accept=".mp4,.mov,video/mp4,video/quicktime" />
             + Enviar MP4 / MOV
           </label>
-          <button type="button" class="btn btn-secondary btn-sm" id="lib-folder-batch">Agendar pasta em lote</button>
         </div>
       </div>
 
-      ${
-        backend !== "local"
-          ? `<div class="empty-state">
-              <h3>Armazenamento ${escapeHtml(providerLabels[provider] || "S3")} ativo</h3>
-              <p>Envie um arquivo ou importe uma pasta do seu computador acima para gerar URLs públicas automaticamente e agendar no editor.</p>
-            </div>`
-          : state.localMedia.length
-            ? `<div class="card-grid-2">
-                ${state.localMedia
-                  .map(
-                    (f) => `
-                      <article class="panel-card">
-                        <div class="section-head" style="margin-bottom:8px;">
-                          <strong>${escapeHtml(f.object_key)}</strong>
-                          <span class="mono-caption">${(f.size_bytes / (1024 * 1024)).toFixed(1)} MB</span>
-                        </div>
-                        <div style="font-size:12px;color:var(--muted);word-break:break-all;margin-bottom:12px;">${escapeHtml(f.media_url)}</div>
-                        <button type="button" class="btn btn-primary btn-sm" data-use-media="${escapeHtml(f.media_url)}">Usar no editor</button>
-                      </article>
-                    `,
-                  )
-                  .join("")}
-              </div>`
-            : `<div class="empty-state">
-                <h3>Pasta local vazia (${escapeHtml(cfg?.local_media_dir || "./media")})</h3>
-                <p>Coloque vídeos MP4/MOV na pasta configurada, importe uma pasta do seu computador acima ou selecione outra pasta em Configurações.</p>
-              </div>`
-      }
+      <div class="empty-state">
+        <h3>${f.storageConfigured ? `Armazenamento ${providerLabel} pronto` : "Configure o Cloudflare R2 para enviar vídeos"}</h3>
+        <p>${
+          f.storageConfigured
+            ? "Envie um vídeo MP4/MOV ou importe uma pasta do seu computador acima para subir ao bucket público e gerar URLs HTTPS automaticamente."
+            : "O Postqueue usa armazenamento S3-compatível com URL pública HTTPS (recomendado: Cloudflare R2 gratuito até 10 GB/mês) para garantir entregas estáveis na API da Meta."
+        }</p>
+        ${
+          !f.storageConfigured
+            ? `<button type="button" class="btn btn-primary btn-sm" id="lib-empty-setup-btn">Configurar Cloudflare R2</button>`
+            : ""
+        }
+      </div>
     `;
 
     document.getElementById("lib-switch-mode").onclick = () => navigate("settings");
+    const emptySetupBtn = document.getElementById("lib-empty-setup-btn");
+    if (emptySetupBtn) emptySetupBtn.onclick = () => navigate("settings");
     document.getElementById("lib-folder-import").onchange = async (e) => {
       if (e.target.files?.length) await uploadMultipleMediaFiles(e.target.files);
     };
@@ -2179,17 +2175,6 @@
       state.composer.mode = "single";
       navigate("composer");
     };
-    document.getElementById("lib-folder-batch").onclick = () => {
-      state.composer.mode = "folder";
-      navigate("composer");
-    };
-    root.querySelectorAll("[data-use-media]").forEach((btn) => {
-      btn.onclick = () => {
-        state.composer.mode = "single";
-        state.composer.mediaUrl = btn.getAttribute("data-use-media");
-        navigate("composer");
-      };
-    });
   }
 
   async function openFolderPickerModal() {
@@ -2283,25 +2268,19 @@
 
   function buildStoragePayload() {
     const f = state.integrationForm;
-    const provider = f.storageProvider;
-    const backend = provider === "local" ? "local" : "s3";
+    const provider = f.storageProvider === "s3" ? "s3" : "r2";
     const payload = {
-      storage_backend: backend,
+      storage_backend: "s3",
       storage_provider: provider,
       media_cleanup_policy: f.mediaCleanupPolicy,
+      s3_endpoint_url: f.s3EndpointUrl.trim(),
+      s3_public_base_url: f.s3PublicBaseUrl.trim(),
+      s3_bucket: f.s3Bucket.trim(),
+      s3_region: f.s3Region.trim() || (provider === "r2" ? "auto" : "us-east-1"),
+      s3_access_key_id: f.s3AccessKeyId.trim(),
     };
-    if (backend === "local") {
-      payload.local_media_dir = f.localMediaDir.trim();
-      payload.local_media_public_base_url = f.localMediaPublicBaseUrl.trim();
-    } else {
-      payload.s3_endpoint_url = f.s3EndpointUrl.trim();
-      payload.s3_public_base_url = f.s3PublicBaseUrl.trim();
-      payload.s3_bucket = f.s3Bucket.trim();
-      payload.s3_region = f.s3Region.trim() || "us-east-1";
-      payload.s3_access_key_id = f.s3AccessKeyId.trim();
-      if (f.s3SecretAccessKey.trim()) {
-        payload.s3_secret_access_key = f.s3SecretAccessKey.trim();
-      }
+    if (f.s3SecretAccessKey.trim()) {
+      payload.s3_secret_access_key = f.s3SecretAccessKey.trim();
     }
     return payload;
   }
@@ -2323,8 +2302,7 @@
 
   function renderSettings(root) {
     const f = state.integrationForm;
-    const isLocal = f.storageProvider === "local";
-    const isR2 = f.storageProvider === "r2";
+    const isR2 = f.storageProvider !== "s3";
     const s = state.systemStatus;
 
     root.innerHTML = `
@@ -2332,107 +2310,73 @@
         <article class="panel-card">
           <div class="section-head">
             <div>
-              <div class="mono-caption" style="margin-bottom:4px;">01  /  MODO DE CONEXÃO DE MÍDIA</div>
-              <h2 class="section-title">Armazenamento e entrega dos Reels</h2>
+              <div class="mono-caption" style="margin-bottom:4px;">01  /  ARMAZENAMENTO DE MÍDIA</div>
+              <h2 class="section-title">Armazenamento público dos Reels</h2>
             </div>
-            <span class="pill ${isLocal ? "pill-scheduled" : "pill-active"}">
-              <span class="pill-dot"></span>${isLocal ? "Pasta local" : isR2 ? "Cloudflare R2" : "S3 / MinIO"}
+            <span class="pill ${f.storageConfigured ? "pill-active" : "pill-degraded"}">
+              <span class="pill-dot"></span>${f.storageConfigured ? (isR2 ? "Cloudflare R2 ativo" : "S3 ativo") : "Configuração pendente"}
             </span>
           </div>
 
-          <div class="format-tabs" style="margin-bottom:18px;">
-            <button type="button" class="format-tab${isLocal ? " active" : ""}" data-storage-mode="local">Pasta local (Envio direto Meta)</button>
-            <button type="button" class="format-tab${isR2 ? " active" : ""}" data-storage-mode="r2">Cloudflare R2 (CDN pública)</button>
-            <button type="button" class="format-tab${f.storageProvider === "s3" || f.storageProvider === "minio" ? " active" : ""}" data-storage-mode="s3">S3 / MinIO</button>
+          <div class="format-tabs" style="grid-template-columns:1fr 1fr;margin-bottom:18px;">
+            <button type="button" class="format-tab${isR2 ? " active" : ""}" data-storage-mode="r2">Cloudflare R2 (Recomendado)</button>
+            <button type="button" class="format-tab${!isR2 ? " active" : ""}" data-storage-mode="s3">Outro S3-compatível (AWS / Backblaze / MinIO)</button>
           </div>
 
           ${
-            isLocal
-              ? `
-                <div class="panel-card" style="background:var(--stone);margin-bottom:14px;padding:12px 14px;">
+            isR2
+              ? `<div class="panel-card" style="background:var(--stone);margin-bottom:14px;padding:12px 14px;">
                   <div style="font-size:12.5px;line-height:1.55;">
-                    <strong>Opção 1 (100% local):</strong> com <strong>Login Unificado</strong>, o Postqueue envia o arquivo MP4/MOV diretamente da pasta local para os servidores da Meta (<code>rupload.facebook.com</code>) na hora agendada, sem precisar de URL pública ou Cloudflare.<br/>
-                    <strong>Opção 2 (Fallback):</strong> caso algum Reel longo dê timeout no envio direto ou você use <em>Instagram Login legado</em>, alterne para a aba <strong>Cloudflare R2 (CDN pública)</strong> ao lado.
+                    <strong>Cloudflare R2 (padrão recomendado — grátis até 10 GB/mês, zero egress):</strong><br/>
+                    <strong>1.</strong> No painel da Cloudflare → <strong>R2 Object Storage</strong>, clique em <strong>Criar bucket</strong> (ex.: <code>postqueue-media</code>) e ative a <strong>URL de desenvolvimento pública</strong> (<code>https://pub-xxxx.r2.dev</code>) ou domínio próprio.<br/>
+                    <strong>2.</strong> Em <strong>Gerenciar Tokens de API R2</strong>, gere um token com permissão de <em>Leitura e Gravação de Objetos</em>.<br/>
+                    <strong>3.</strong> Preencha abaixo, clique em <strong>Testar conexão</strong> e depois em <strong>Salvar conexão</strong>.
                   </div>
-                </div>
-                <div class="form-grid-2">
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-local-dir">Pasta monitorada (container)</label>
-                    <div class="input-with-btn">
-                      <input id="cfg-local-dir" class="text-input" type="text" value="${escapeHtml(f.localMediaDir)}" placeholder="/app/media" />
-                      <button type="button" class="btn btn-secondary btn-sm" id="cfg-browse-folder-btn">Selecionar pasta</button>
-                    </div>
-                    <p class="field-hint">No Docker Compose, a pasta <code>./media</code> do projeto já está montada em <code>/app/media</code>.</p>
+                </div>`
+              : `<div class="panel-card" style="background:var(--stone);margin-bottom:14px;padding:12px 14px;">
+                  <div style="font-size:12.5px;line-height:1.55;">
+                    Use qualquer serviço S3-compatível com URL pública <strong>HTTPS</strong> acessível pela Meta (AWS S3, Backblaze B2, Wasabi ou MinIO exposto em HTTPS).
                   </div>
+                </div>`
+          }
 
+          <div class="form-grid-2">
+            ${
+              isR2
+                ? `
                   <div class="field-group">
-                    <label class="field-label" for="cfg-local-url">URL base local / túnel (opcional para Login Unificado)</label>
-                    <input id="cfg-local-url" class="text-input" type="url" value="${escapeHtml(f.localMediaPublicBaseUrl)}" placeholder="http://localhost:8000/media/files" />
-                    <p class="field-hint">No Login Unificado pode manter <code>localhost:8000</code>. Túnel HTTPS só é necessário para Instagram Login legado ou acesso externo.</p>
+                    <label class="field-label" for="cfg-r2-account">Cloudflare Account ID</label>
+                    <input id="cfg-r2-account" class="text-input" type="text" value="${escapeHtml(f.r2AccountId)}" placeholder="ex.: 4a1b2c3d4e5f67890abcdef" />
+                    <p class="field-hint">Preenche automaticamente o endpoint S3 da Cloudflare R2 e região <code>auto</code>.</p>
                   </div>
-                </div>
-
-                <div style="margin-top:14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:12px 14px;background:var(--stone);border-radius:10px;">
-                  <div>
-                    <strong style="font-size:13px;display:block;">Importar vídeos de uma pasta do computador</strong>
-                    <span class="field-hint">Escolha qualquer pasta do Windows para enviar os MP4/MOV diretamente para a pasta do Postqueue.</span>
-                  </div>
-                  <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
-                    <input type="file" id="cfg-pc-folder-import" class="hidden" webkitdirectory directory multiple />
-                    ${f.importingFolder ? "Enviando vídeos..." : "Selecionar pasta do PC"}
-                  </label>
-                </div>
-              `
-              : `
-                ${
-                  isR2
-                    ? `<div class="panel-card" style="background:var(--stone);margin-bottom:14px;padding:12px 14px;">
-                        <div style="font-size:12.5px;line-height:1.55;">
-                          <strong>Cloudflare R2 (Opção 2 / Fallback CDN pública):</strong><br/>
-                          <strong>1.</strong> No painel da Cloudflare → <strong>R2 Object Storage</strong>, crie um bucket e ative a <strong>Public Development URL</strong> (<code>https://pub-xxxx.r2.dev</code>) ou domínio customizado.<br/>
-                          <strong>2.</strong> Em <strong>Manage R2 API Tokens</strong>, gere uma chave com permissão de <em>Object Read & Write</em> para o bucket.<br/>
-                          <strong>3.</strong> Preencha abaixo, clique em <strong>Testar conexão</strong> e depois em <strong>Salvar conexão</strong>.
-                        </div>
-                      </div>`
-                    : ""
-                }
-                <div class="form-grid-2">
-                  ${
-                    isR2
-                      ? `
-                        <div class="field-group">
-                          <label class="field-label" for="cfg-r2-account">Cloudflare Account ID</label>
-                          <input id="cfg-r2-account" class="text-input" type="text" value="${escapeHtml(f.r2AccountId)}" placeholder="ex.: 4a1b2c3d4e5f67890abcdef" />
-                          <p class="field-hint">Preenche automaticamente o endpoint S3 da Cloudflare R2 e região <code>auto</code>.</p>
-                        </div>
-                      `
-                      : `
-                        <div class="field-group">
-                          <label class="field-label" for="cfg-s3-region">Região S3</label>
-                          <input id="cfg-s3-region" class="text-input" type="text" value="${escapeHtml(f.s3Region)}" placeholder="us-east-1" />
-                        </div>
-                      `
-                  }
-
+                `
+                : `
                   <div class="field-group">
-                    <label class="field-label" for="cfg-s3-endpoint">${isR2 ? "Endpoint R2" : "Endpoint URL (S3 / MinIO)"}</label>
-                    <input id="cfg-s3-endpoint" class="text-input" type="url" value="${escapeHtml(f.s3EndpointUrl)}" placeholder="${isR2 ? "https://<account-id>.r2.cloudflarestorage.com" : "http://minio:9000"}" />
+                    <label class="field-label" for="cfg-s3-region">Região S3</label>
+                    <input id="cfg-s3-region" class="text-input" type="text" value="${escapeHtml(f.s3Region)}" placeholder="us-east-1" />
                   </div>
+                `
+            }
 
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-s3-public">URL pública do bucket (HTTPS)</label>
-                    <input id="cfg-s3-public" class="text-input" type="url" value="${escapeHtml(f.s3PublicBaseUrl)}" placeholder="${isR2 ? "https://pub-xxxx.r2.dev" : "https://cdn.seudominio.com/postqueue-media"}" />
-                  </div>
+            <div class="field-group">
+              <label class="field-label" for="cfg-s3-endpoint">${isR2 ? "Endpoint R2" : "Endpoint URL (S3-compatível)"}</label>
+              <input id="cfg-s3-endpoint" class="text-input" type="url" value="${escapeHtml(f.s3EndpointUrl)}" placeholder="${isR2 ? "https://<account-id>.r2.cloudflarestorage.com" : "https://s3.us-east-1.amazonaws.com"}" />
+            </div>
 
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-s3-bucket">Nome do Bucket</label>
-                    <input id="cfg-s3-bucket" class="text-input" type="text" value="${escapeHtml(f.s3Bucket)}" placeholder="postqueue-media" />
-                  </div>
+            <div class="field-group">
+              <label class="field-label" for="cfg-s3-public">URL pública do bucket (HTTPS)</label>
+              <input id="cfg-s3-public" class="text-input" type="url" value="${escapeHtml(f.s3PublicBaseUrl)}" placeholder="${isR2 ? "https://pub-xxxx.r2.dev" : "https://cdn.seudominio.com/postqueue-media"}" />
+            </div>
 
-                  <div class="field-group">
-                    <label class="field-label" for="cfg-s3-key">Access Key ID (Token R2 / S3)</label>
-                    <input id="cfg-s3-key" class="text-input" type="text" value="${escapeHtml(f.s3AccessKeyId)}" placeholder="Access Key ID" autocomplete="off" />
-                  </div>
+            <div class="field-group">
+              <label class="field-label" for="cfg-s3-bucket">Nome do Bucket</label>
+              <input id="cfg-s3-bucket" class="text-input" type="text" value="${escapeHtml(f.s3Bucket)}" placeholder="postqueue-media" />
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="cfg-s3-key">Access Key ID (Token R2 / S3)</label>
+              <input id="cfg-s3-key" class="text-input" type="text" value="${escapeHtml(f.s3AccessKeyId)}" placeholder="Access Key ID" autocomplete="off" />
+            </div>
 
                   <div class="field-group">
                     <label class="field-label" for="cfg-s3-secret">
@@ -2442,8 +2386,7 @@
                     <input id="cfg-s3-secret" class="text-input" type="password" value="${escapeHtml(f.s3SecretAccessKey)}" placeholder="${f.hasS3Secret ? "•••••••• (salvo — deixe vazio para manter)" : "Cole sua Secret Access Key"}" autocomplete="new-password" />
                   </div>
                 </div>
-              `
-          }
+          <p class="field-hint" style="margin-top:10px;">Dica: selecione <strong>Excluir</strong> em limpeza pós-publicação para remover vídeos já publicados e manter os 10 GB gratuitos do Cloudflare R2 sempre livres.</p>
 
           <div class="toolbar-row" style="margin-top:18px;margin-bottom:0;">
             <div class="toolbar-group">

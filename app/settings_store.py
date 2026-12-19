@@ -83,8 +83,8 @@ def infer_storage_provider(
     if explicit_provider in {"r2", "s3", "minio"}:
         return explicit_provider  # type: ignore[return-value]
 
-    endpoint = settings.s3_endpoint_url.lower()
-    if "r2.cloudflarestorage.com" in endpoint:
+    endpoint = settings.s3_endpoint_url.strip().lower()
+    if not endpoint or "r2.cloudflarestorage.com" in endpoint:
         return "r2"
     if "minio" in endpoint or endpoint.startswith("http://localhost:9000"):
         return "minio"
